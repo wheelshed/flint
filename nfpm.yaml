@@ -1,0 +1,30 @@
+name: flint
+arch: amd64
+platform: linux
+version: "${VERSION}"
+release: "1"
+section: utils
+priority: optional
+maintainer: "WheelShed <mancuoj@gmail.com>"
+description: |
+  Flint — Minimal CPU-rendered keyboard launcher for Linux X11.
+homepage: "https://github.com/wheelshed/flint"
+license: Apache-2.0
+
+contents:
+  - src: target/x86_64-unknown-linux-gnu/release/flint
+    dst: /usr/bin/flint
+    file_info:
+      mode: 0755
+  - src: assets/flint.desktop
+    dst: /usr/share/applications/io.github.wheelshed.flint.desktop
+    file_info:
+      mode: 0644
+  - src: assets/flint-autostart.desktop
+    dst: /etc/xdg/autostart/io.github.wheelshed.flint.desktop
+    file_info:
+      mode: 0644
+  - src: assets/flint.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github.wheelshed.flint.svg
+    file_info:
+      mode: 0644

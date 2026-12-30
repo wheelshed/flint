@@ -1,6 +1,7 @@
 mod apps;
 mod config;
 mod history;
+mod install;
 mod updater;
 
 use cpui::{
@@ -14,9 +15,9 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use apps::{AppEntry, load_apps};
 use config::{AppConfig, UpdateMode};
 use history::History;
+use install::{APP_ID, InstallKind};
 use updater::{CURRENT_VERSION, UpdateState, Updater};
 
-const APP_ID: &str = "io.github.wheelshed.flint";
 const HOTKEY_PRESETS: &[(&str, &str)] = &[
     ("alt-space", "Alt+Space"),
     ("ctrl-space", "Ctrl+Space"),
@@ -77,11 +78,12 @@ struct Launcher {
     registered_hotkey: Option<Shortcut>,
     hotkey_status: HotkeyStatus,
     config: AppConfig,
+    autostart: bool,
     hotkey_draft: String,
     hotkey_error: Option<String>,
     updater: Updater,
     checked_on_boot: bool,
-    pending_restart: Option<bool>, // Some(start_hidden)
+    pending_restart: Option<bool>,
     view: View,
     apps: Vec<AppEntry>,
     history: History,
@@ -116,6 +118,8 @@ impl Launcher {
             },
         };
 
+        let install_kind = install::detect_install_kind();
+        let autostart = install::is_autostart_enabled();
         let apps = load_apps();
         let history = History::load();
         let hotkey_draft = config.hotkey.clone();
@@ -126,9 +130,10 @@ impl Launcher {
             registered_hotkey,
             hotkey_status,
             config,
+            autostart,
             hotkey_draft,
             hotkey_error: None,
-            updater: Updater::new(),
+            updater: Updater::new(install_kind),
             checked_on_boot: false,
             pending_restart: None,
             view: View::Search,
@@ -159,6 +164,7 @@ impl Launcher {
         self.view = View::Settings;
         self.hotkey_draft = self.config.hotkey.clone();
         self.hotkey_error = None;
+        self.autostart = install::is_autostart_enabled();
     }
 
     fn back_to_search(&mut self) {
@@ -275,7 +281,6 @@ impl Launcher {
     }
 
     fn perform_restart(&mut self, app: &mut AppControl<'_>, start_hidden: bool) {
-        // Release single-instance lock & global hotkeys before spawning the new binary.
         drop(self.shortcuts.take());
         drop(self.instance.take());
         if updater::spawn_restarted(start_hidden).is_ok() {
@@ -408,7 +413,6 @@ impl Launcher {
                                         Style::row().gap(10).items_center().w_fill(),
                                     )
                                     .children(|ui| {
-                                        // 26x26 subtle monogram / terminal badge
                                         ui.container(
                                             Style::row()
                                                 .w(26)
@@ -440,7 +444,6 @@ impl Launcher {
                                             }
                                         });
 
-                                        // Title + subtitle
                                         ui.container(Style::column().gap(1).w_fill())
                                             .children(|ui| {
                                                 ui.text(&app.name).font_medium().truncate();
@@ -472,7 +475,7 @@ impl Launcher {
 
         ui.separator();
 
-        // 3. Minimal self-explanatory footer (draggable)
+        // 3. Footer (draggable)
         ui.container(
             Style::row()
                 .w_fill()
@@ -484,7 +487,6 @@ impl Launcher {
         )
         .drag_window()
         .children(|ui| {
-            // Left: subtle brand or update status pill
             match &self.updater.state {
                 UpdateState::Available(info) => {
                     let label = format!("v{} 可用 · 更新", info.version);
@@ -514,7 +516,6 @@ impl Launcher {
                 }
             }
 
-            // Right: clean keycap hints
             ui.container(Style::row().gap(12).items_center())
                 .children(|ui| {
                     ui.container(Style::row().gap(5).items_center())
@@ -590,15 +591,15 @@ impl Launcher {
 
         ui.separator();
 
-        // 2. Settings body (two clean cards, zero verbose paragraphs)
-        ui.container(Style::column().w_fill().h_fill().p(16).gap(12))
+        // 2. Settings body
+        ui.container(Style::column().w_fill().h_fill().px(16).py(12).gap(10))
             .children(|ui| {
                 // Card A: Global Hotkey
                 ui.container(
                     Style::column()
                         .w_fill()
-                        .p(14)
-                        .gap(10)
+                        .p(12)
+                        .gap(9)
                         .rounded(10)
                         .bg(p.surface)
                         .border(1, p.border),
@@ -632,7 +633,6 @@ impl Launcher {
                                 });
                         });
 
-                    // Preset pills
                     ui.container(Style::row().w_fill().gap(6).items_center())
                         .children(|ui| {
                             for &(value, label) in HOTKEY_PRESETS {
@@ -649,7 +649,6 @@ impl Launcher {
                             }
                         });
 
-                    // Custom hotkey row
                     ui.container(Style::row().w_fill().gap(8).items_center())
                         .children(|ui| {
                             let resp = ui
@@ -682,17 +681,34 @@ impl Launcher {
                     }
                 });
 
-                // Card B: Updates
+                // Card B: Autostart & Updates
                 ui.container(
                     Style::column()
                         .w_fill()
-                        .p(14)
-                        .gap(12)
+                        .p(12)
+                        .gap(10)
                         .rounded(10)
                         .bg(p.surface)
                         .border(1, p.border),
                 )
                 .children(|ui| {
+                    // Row 1: Autostart
+                    ui.container(Style::row().w_fill().items_center().justify_between())
+                        .children(|ui| {
+                            ui.container(Style::row().gap(8).items_center())
+                                .children(|ui| {
+                                    ui.icon(IconName::Zap).size(15).text_color(p.text_muted);
+                                    ui.text("开机自启").font_medium();
+                                });
+
+                            if ui.switch(&mut self.autostart, "").response().changed() {
+                                install::set_autostart(self.autostart);
+                            }
+                        });
+
+                    ui.separator();
+
+                    // Row 2: Update Mode
                     ui.container(Style::row().w_fill().items_center().justify_between())
                         .children(|ui| {
                             ui.container(Style::row().gap(8).items_center())
@@ -703,24 +719,27 @@ impl Launcher {
                                     ui.text("更新方式").font_medium();
                                 });
 
-                            let mut mode = self.config.update_mode;
-                            if ui.segmented(&mut mode).small().children(|s| {
-                                s.item(UpdateMode::Manual, "手动确认");
-                                s.item(UpdateMode::Auto, "自动更新");
-                            }) {
-                                self.config.update_mode = mode;
-                                self.config.save();
-                                if mode == UpdateMode::Auto
-                                    && let UpdateState::Available(info) =
-                                        self.updater.state.clone()
-                                {
-                                    self.updater.start_download(info, ui.waker());
+                            if self.updater.kind == InstallKind::UserWritable {
+                                let mut mode = self.config.update_mode;
+                                if ui.segmented(&mut mode).small().children(|s| {
+                                    s.item(UpdateMode::Manual, "手动确认");
+                                    s.item(UpdateMode::Auto, "自动更新");
+                                }) {
+                                    self.config.update_mode = mode;
+                                    self.config.save();
+                                    if mode == UpdateMode::Auto
+                                        && let UpdateState::Available(info) =
+                                            self.updater.state.clone()
+                                    {
+                                        self.updater.start_download(info, ui.waker());
+                                    }
                                 }
+                            } else {
+                                ui.badge("RPM · 手动授权");
                             }
                         });
 
-                    ui.separator();
-
+                    // Row 3: Update Status & Action
                     ui.container(Style::row().w_fill().items_center().justify_between())
                         .children(|ui| {
                             match &self.updater.state {
@@ -752,7 +771,7 @@ impl Launcher {
                                     ui.container(Style::row().gap(6).items_center())
                                         .children(|ui| {
                                             ui.spinner().size(12);
-                                            ui.text(format!("正在下载 v{ver}…"))
+                                            ui.text(format!("正在更新 v{ver}…"))
                                                 .text_sm()
                                                 .muted();
                                         });
@@ -862,16 +881,15 @@ impl App for Launcher {
             self.updater.start_check(waker.clone());
         }
 
-        let auto_mode = self.config.update_mode == UpdateMode::Auto;
+        let auto_mode =
+            self.config.update_mode == UpdateMode::Auto && self.updater.supports_silent_auto();
         self.updater.poll(auto_mode, &waker);
 
-        // User-triggered restart
         if let Some(start_hidden) = self.pending_restart.take() {
             self.perform_restart(app, start_hidden);
             return;
         }
 
-        // Silent hot-restart in Auto mode once the window is hidden
         if auto_mode
             && matches!(self.updater.state, UpdateState::ReadyToRestart(_))
             && !app.is_window_visible(Window::MAIN)
@@ -918,13 +936,12 @@ impl App for Launcher {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // Blur-to-hide
         let focused = ui.window_focused();
         if self.was_focused && !focused {
             self.was_focused = false;
             ui.hide_window();
-            // Trigger update() so Auto mode can silently hot-restart right after hiding.
             if self.config.update_mode == UpdateMode::Auto
+                && self.updater.supports_silent_auto()
                 && matches!(self.updater.state, UpdateState::ReadyToRestart(_))
             {
                 ui.waker().wake();
@@ -933,7 +950,6 @@ impl App for Launcher {
         }
         self.was_focused = focused;
 
-        // Global in-window shortcuts
         if ui.shortcut_pressed(Shortcut::new('q').ctrl()) {
             ui.quit();
             return;
@@ -996,7 +1012,24 @@ fn window_options(start_hidden: bool) -> Options {
 }
 
 fn main() -> Result<(), cpui::Error> {
-    let start_hidden = std::env::args().any(|a| a == "--hidden");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("flint {CURRENT_VERSION}");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--install") {
+        if let Err(err) = install::run_user_install() {
+            eprintln!("[flint] {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--uninstall") {
+        install::run_user_uninstall();
+        return Ok(());
+    }
+
+    let start_hidden = args.iter().any(|a| a == "--hidden");
 
     let instance = match SingleInstance::acquire(APP_ID) {
         Ok(Acquired::Held(inst)) => Some(inst),

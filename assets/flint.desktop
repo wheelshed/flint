@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Flint
+GenericName=Application Launcher
+Comment=Minimal CPU-rendered keyboard launcher
+Exec=/usr/bin/flint
+Icon=io.github.wheelshed.flint
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+StartupWMClass=io.github.wheelshed.flint

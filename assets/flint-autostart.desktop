@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Flint
+Comment=Start Flint in background
+Exec=/usr/bin/flint --hidden
+Icon=io.github.wheelshed.flint
+Terminal=false
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

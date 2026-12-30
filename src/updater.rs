@@ -6,16 +6,20 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use cpui::Waker;
 use serde::Deserialize;
 
+use crate::install::InstallKind;
+
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/wheelshed/flint/releases/latest";
 const ASSET_TARBALL: &str = "flint-linux-x86_64.tar.gz";
 const ASSET_SHA256: &str = "flint-linux-x86_64.tar.gz.sha256";
+const ASSET_RPM: &str = "flint-linux-x86_64.rpm";
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub version: String,
-    pub tarball_url: String,
+    pub tarball_url: Option<String>,
     pub sha256_url: Option<String>,
+    pub rpm_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,17 +41,23 @@ pub enum UpdateMsg {
 pub struct Updater {
     tx: Sender<UpdateMsg>,
     rx: Receiver<UpdateMsg>,
+    pub kind: InstallKind,
     pub state: UpdateState,
 }
 
 impl Updater {
-    pub fn new() -> Self {
+    pub fn new(kind: InstallKind) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             tx,
             rx,
+            kind,
             state: UpdateState::Idle,
         }
+    }
+
+    pub fn supports_silent_auto(&self) -> bool {
+        self.kind == InstallKind::UserWritable
     }
 
     pub fn start_check(&mut self, waker: Waker) {
@@ -74,24 +84,26 @@ impl Updater {
             return;
         }
         let version = info.version.clone();
+        let kind = self.kind;
         self.state = UpdateState::Downloading(version);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = download_and_replace(&info);
+            let res = match kind {
+                InstallKind::UserWritable => download_and_replace_tarball(&info),
+                InstallKind::SystemPackage => download_and_install_rpm(&info),
+            };
             let _ = tx.send(UpdateMsg::Installed(res));
             waker.wake();
         });
     }
 
-    /// Drains background messages. Returns `true` if a new release became available
-    /// or finished installing.
     pub fn poll(&mut self, auto_download: bool, waker: &Waker) -> bool {
         let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
                 UpdateMsg::Checked(Ok(Some(info))) => {
-                    if auto_download {
+                    if auto_download && self.supports_silent_auto() {
                         self.start_download(info, waker.clone());
                     } else {
                         self.state = UpdateState::Available(info);
@@ -156,27 +168,35 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
         return Ok(None);
     }
 
-    let tarball_url = release
-        .assets
-        .iter()
-        .find(|a| a.name == ASSET_TARBALL)
-        .map(|a| a.browser_download_url.clone())
-        .ok_or_else(|| "未找到 Linux 安装包".to_string())?;
+    let find = |name: &str| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.browser_download_url.clone())
+    };
 
-    let sha256_url = release
-        .assets
-        .iter()
-        .find(|a| a.name == ASSET_SHA256)
-        .map(|a| a.browser_download_url.clone());
+    let tarball_url = find(ASSET_TARBALL);
+    let sha256_url = find(ASSET_SHA256);
+    let rpm_url = find(ASSET_RPM);
+
+    if tarball_url.is_none() && rpm_url.is_none() {
+        return Err("未找到 Linux 安装包".to_string());
+    }
 
     Ok(Some(ReleaseInfo {
         version: remote,
         tarball_url,
         sha256_url,
+        rpm_url,
     }))
 }
 
-fn download_and_replace(info: &ReleaseInfo) -> Result<String, String> {
+fn download_and_replace_tarball(info: &ReleaseInfo) -> Result<String, String> {
+    let tarball_url = info
+        .tarball_url
+        .as_deref()
+        .ok_or_else(|| "缺少 tar.gz 安装包".to_string())?;
     let current_exe =
         std::env::current_exe().map_err(|_| "无法定位当前程序路径".to_string())?;
     let exe_dir = current_exe
@@ -189,7 +209,7 @@ fn download_and_replace(info: &ReleaseInfo) -> Result<String, String> {
 
     let result = (|| -> Result<String, String> {
         let tar_path = tmp_dir.join(ASSET_TARBALL);
-        curl_download(&info.tarball_url, &tar_path)?;
+        curl_download(tarball_url, &tar_path)?;
 
         if let Some(sha_url) = &info.sha256_url {
             let sha_path = tmp_dir.join(ASSET_SHA256);
@@ -211,7 +231,6 @@ fn download_and_replace(info: &ReleaseInfo) -> Result<String, String> {
             return Err("压缩包缺少 flint".to_string());
         }
 
-        // Stage next to current_exe so rename is atomic on the same filesystem.
         let staged = exe_dir.join(format!(".flint.new.{}", std::process::id()));
         fs::copy(&extracted, &staged).map_err(|_| "无写入权限".to_string())?;
 
@@ -226,6 +245,41 @@ fn download_and_replace(info: &ReleaseInfo) -> Result<String, String> {
             "替换文件失败".to_string()
         })?;
 
+        Ok(info.version.clone())
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+fn download_and_install_rpm(info: &ReleaseInfo) -> Result<String, String> {
+    let rpm_url = info
+        .rpm_url
+        .as_deref()
+        .ok_or_else(|| "缺少 RPM 安装包".to_string())?;
+
+    let tmp_dir = std::env::temp_dir().join(format!("flint-rpm-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|_| "创建临时目录失败".to_string())?;
+
+    let result = (|| -> Result<String, String> {
+        let rpm_path = tmp_dir.join(ASSET_RPM);
+        curl_download(rpm_url, &rpm_path)?;
+
+        let rpm_str = rpm_path.to_str().unwrap_or_default();
+        let status = Command::new("pkexec")
+            .args(["dnf", "install", "-y", rpm_str])
+            .status()
+            .or_else(|_| {
+                Command::new("pkexec")
+                    .args(["rpm", "-Uvh", rpm_str])
+                    .status()
+            })
+            .map_err(|_| "需手动执行 sudo dnf install".to_string())?;
+
+        if !status.success() {
+            return Err("授权取消或安装失败".to_string());
+        }
         Ok(info.version.clone())
     })();
 
