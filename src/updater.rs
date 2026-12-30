@@ -4,13 +4,13 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use cpui::Waker;
-use serde::Deserialize;
 
 use crate::install::InstallKind;
 use crate::proxy::{self, ProxyConfig};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const LATEST_RELEASE_API: &str = "https://api.github.com/repos/wheelshed/flint/releases/latest";
+const LATEST_RELEASE_URL: &str = "https://github.com/wheelshed/flint/releases/latest";
+const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/wheelshed/flint/releases/download";
 const ASSET_TARBALL: &str = "flint-linux-x86_64.tar.gz";
 const ASSET_SHA256: &str = "flint-linux-x86_64.tar.gz.sha256";
 const ASSET_RPM: &str = "flint-linux-x86_64.rpm";
@@ -130,33 +130,23 @@ impl Updater {
     }
 }
 
-#[derive(Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    assets: Vec<GhAsset>,
-}
-
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
-}
-
+/// Checks the latest version via `github.com/.../releases/latest` redirect instead of
+/// `api.github.com`, avoiding the 60 req/hr unauthenticated IP rate limit on shared proxies.
 fn fetch_latest_release(proxy_cfg: &ProxyConfig) -> Result<Option<ReleaseInfo>, String> {
     let mut cmd = Command::new("curl");
     proxy_cfg.apply_to(&mut cmd);
     let output = cmd
         .args([
-            "-fsSL",
+            "-fsSLI",
             "--connect-timeout",
             "8",
             "--max-time",
             "20",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: flint",
-            LATEST_RELEASE_API,
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{url_effective}",
+            LATEST_RELEASE_URL,
         ])
         .output()
         .map_err(|_| "未找到 curl".to_string())?;
@@ -165,35 +155,23 @@ fn fetch_latest_release(proxy_cfg: &ProxyConfig) -> Result<Option<ReleaseInfo>, 
         return Err(describe_curl_error(output.status.code()));
     }
 
-    let release: GhRelease =
-        serde_json::from_slice(&output.stdout).map_err(|_| "解析版本失败".to_string())?;
-    let remote = release.tag_name.trim_start_matches('v').to_string();
+    let final_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let tag = final_url
+        .rsplit_once("/releases/tag/")
+        .map(|(_, t)| t.trim_end_matches('/').to_string())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "未找到发布版本".to_string())?;
 
+    let remote = tag.trim_start_matches('v').to_string();
     if !is_newer(&remote, CURRENT_VERSION) {
         return Ok(None);
     }
 
-    let find = |name: &str| {
-        release
-            .assets
-            .iter()
-            .find(|a| a.name == name)
-            .map(|a| a.browser_download_url.clone())
-    };
-
-    let tarball_url = find(ASSET_TARBALL);
-    let sha256_url = find(ASSET_SHA256);
-    let rpm_url = find(ASSET_RPM);
-
-    if tarball_url.is_none() && rpm_url.is_none() {
-        return Err("未找到 Linux 安装包".to_string());
-    }
-
     Ok(Some(ReleaseInfo {
         version: remote,
-        tarball_url,
-        sha256_url,
-        rpm_url,
+        tarball_url: Some(format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{ASSET_TARBALL}")),
+        sha256_url: Some(format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{ASSET_SHA256}")),
+        rpm_url: Some(format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{ASSET_RPM}")),
     }))
 }
 
@@ -322,7 +300,7 @@ fn describe_curl_error(code: Option<i32>) -> String {
         Some(5) => "无法解析代理".into(),
         Some(6) => "无法解析域名".into(),
         Some(7) => "连接失败（请检查代理）".into(),
-        Some(22) => "GitHub 请求受限".into(),
+        Some(22) => "GitHub 访问失败".into(),
         Some(28) => "连接超时".into(),
         Some(35 | 60) => "TLS 证书错误".into(),
         Some(56) => "代理连接中断".into(),
