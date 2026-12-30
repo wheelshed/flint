@@ -67,3 +67,8 @@ curl -fsSL -o /tmp/flint.rpm \
     <img src="assets/settings-dark.png" width="680" alt="Flint settings" />
   </picture>
 </div>
+
+## 参考
+
+- 代码实现：[cpui](https://github.com/DEEIX-AI/cpui)、[Winc](https://github.com/DEEIX-AI/Winc)
+- 界面与交互：[Tinycast](https://github.com/abue-ammar/tinycast)、[Switchblade](https://github.com/anomalyco/switchblade)
