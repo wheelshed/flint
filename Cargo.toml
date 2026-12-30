@@ -2,7 +2,8 @@
 name = "flint"
 version = "0.11.0"
 edition = "2024"
-description = "更轻、更快的 Linux 桌面启动器，基于 cpui 纯 CPU 渲染"
+description = "更轻、更快的 Linux 桌面启动器，基于 CPUI 纯 CPU 渲染"
+license = "Apache-2.0"
 
 [dependencies]
 cpui = "0.4.3"

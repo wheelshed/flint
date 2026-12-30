@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/flint.svg" width="72" height="72" alt="Flint logo" />
   <h1>Flint</h1>
-  <p>更轻、更快的 Linux 桌面启动器，基于 <a href="https://github.com/DEEIX-AI/cpui">cpui</a> 纯 CPU 渲染。</p>
+  <p>更轻、更快的 Linux 桌面启动器，基于 <a href="https://github.com/DEEIX-AI/cpui">CPUI</a> 纯 CPU 渲染。</p>
   <p>
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/search-dark.png" />
@@ -13,7 +13,7 @@
 
 ## 特性
 
-- **轻量原生**：Rust 单文件编译，纯 CPU 渲染、无浏览器运行时，主力机与无 GPU 低配环境都能流畅运行。
+- **轻量原生**：Rust 单文件编译（安装包约 6 MB），纯 CPU 渲染、无浏览器运行时，主力机与无 GPU 低配环境都能流畅运行。
 - **搜索与切窗**：模糊匹配应用名、命令与拼音，按频率排序；回车优先切回已开窗口，`Shift+Enter` 新开实例。
 - **剪贴板历史**：记录文本、链接、代码与 PNG 图片，支持双栏预览、分类过滤与固定，自动跳过密码管理器。
 - **常驻即用**：单实例托盘运行，支持浅/深色主题、自定义热键、开机自启与感知代理的内置更新。
@@ -61,5 +61,9 @@ curl -fsSL https://raw.githubusercontent.com/wheelshed/flint/main/install.sh | s
 
 ## 参考
 
-- 代码实现：[cpui](https://github.com/DEEIX-AI/cpui)、[Winc](https://github.com/DEEIX-AI/Winc)
+- 代码实现：[CPUI](https://github.com/DEEIX-AI/cpui)、[Winc](https://github.com/DEEIX-AI/Winc)
 - 界面与交互：[Tinycast](https://github.com/abue-ammar/tinycast)、[Switchblade](https://github.com/anomalyco/switchblade)
+
+## 协议
+
+[Apache-2.0](LICENSE)
