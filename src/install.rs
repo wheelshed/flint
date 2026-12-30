@@ -147,7 +147,7 @@ pub fn run_user_install() -> Result<(), String> {
          Type=Application\n\
          Name=Flint\n\
          GenericName=应用启动器\n\
-         Comment=更轻、更快的 Linux 桌面启动器\n\
+         Comment=轻量、原生的 Linux 应用启动器\n\
          Exec={}\n\
          Icon={APP_ID}\n\
          Terminal=false\n\

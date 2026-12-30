@@ -2,7 +2,7 @@
 Type=Application
 Name=Flint
 GenericName=应用启动器
-Comment=更轻、更快的 Linux 桌面启动器
+Comment=轻量、原生的 Linux 应用启动器
 Exec=/usr/bin/flint
 Icon=io.github.wheelshed.flint
 Terminal=false

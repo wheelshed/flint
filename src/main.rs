@@ -2100,6 +2100,7 @@ impl App for Launcher {
             Style::column()
                 .w_fill()
                 .h_fill()
+                .p(1)
                 .bg(p.bg)
                 .border(1, p.border),
         )
