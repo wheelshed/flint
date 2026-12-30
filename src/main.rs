@@ -34,19 +34,30 @@ const BUILTIN_CLIPBOARD_ID: &str = "flint:clipboard";
 /// and Tinycast (`Theme.swift`: 750×475, 56 header, 0.18 top margin).
 const PANEL_W: f32 = 750.0;
 const PANEL_H: f32 = 460.0;
-const HEADER_H: f32 = 56.0;
-/// Leaves 366px for the list (9 * 38 = 342px + 24px peek of row 10, Switchblade `design.blood`).
-const FOOTER_H: f32 = 38.0;
+const HEADER_H: f32 = 54.0;
+const FOOTER_H: f32 = 44.0;
 const INSET_OUTER: f32 = 12.0;
 const PAD_INNER: f32 = 7.0;
 const SPINE_X: f32 = INSET_OUTER + PAD_INNER; // 19px optical spine
-const ROW_SLOT_H: f32 = 38.0;
+/// Exact Switchblade concentric row geometry: 36px pill around 22px icon -> 7px equidistant pad
+/// and 5px icon radius + 7px pad = 12px pill radius.
+const ROW_SLOT_H: f32 = 39.0;
 const ROW_PILL_H: f32 = 36.0;
 const ROW_ICON_SIZE: f32 = 22.0;
+const CLIP_ROW_SLOT_H: f32 = 38.0;
+const CLIP_ROW_PILL_H: f32 = 36.0;
+const CLIP_ICON_SIZE: f32 = 22.0;
+/// Switchblade `view_clipboard.blood`: fixed preview card height so metadata keeps breathing room above footer.
+const CLIP_PREVIEW_H: f32 = 216.0;
+/// Unified 4-step CJK-balanced typography scale across all 3 views.
+const TYPE_HEADER: f32 = 16.0;
+const TYPE_ROW: f32 = 13.5;
+const TYPE_META: f32 = 12.0;
+const TYPE_MICRO: f32 = 11.0;
 /// Switchblade `design.blood`: left split list column width in Clipboard History.
 const CLIP_SPLIT_X: f32 = 330.0;
-/// Switchblade `src/input/scroll.blood`: 22pt top fade, short bottom fade so the peeking row stays legible.
-const SCROLL_FADE_TOP: f32 = 22.0;
+/// Soft scroll feather masks (prevents hard-clipped half glyphs at the bottom edge).
+const SCROLL_FADE_TOP: f32 = 18.0;
 const SCROLL_FADE_BOT: f32 = 22.0;
 /// Tinycast `HoverArming.swift`: deliberate pointer movement threshold in logical pixels.
 const HOVER_ARM_SLOP: f32 = 3.0;
@@ -65,7 +76,7 @@ enum HotkeyStatus {
     Unavailable,
 }
 
-/// Neutral surface ladder modeled after Switchblade & Tinycast (Dark + Light).
+/// Neutral graphite / warm-light surface ladder sampled directly from Switchblade 0.1.20 solid renders.
 #[derive(Clone, Copy)]
 struct Palette {
     bg: Color,
@@ -73,6 +84,10 @@ struct Palette {
     row_hover: Color,
     row_selected: Color,
     pill_hover: Color,
+    chip_active: Color,
+    clip_badge_bg: Color,
+    clip_badge_sel_bg: Color,
+    clip_badge_fg: Color,
     kbd_bg: Color,
     border: Color,
     divider: Color,
@@ -82,57 +97,77 @@ struct Palette {
     accent: Color,
     success: Color,
     danger: Color,
+    syn_kw: Color,
+    syn_type: Color,
+    syn_str: Color,
+    syn_comment: Color,
     badge_tones: [(Color, Color); 6],
 }
 
 impl Palette {
     const DARK: Palette = Palette {
-        bg: Color::hex(0x111214),
-        surface: Color::hex(0x18191d),
-        row_hover: Color::hex(0x191b1f),
-        row_selected: Color::hex(0x23252b),
-        pill_hover: Color::hex(0x22242a),
-        kbd_bg: Color::hex(0x1c1e23),
-        border: Color::hex(0x272930),
-        divider: Color::hex(0x22242b),
-        text: Color::hex(0xededf0),
-        text_muted: Color::hex(0x8b8f99),
-        text_dim: Color::hex(0x636772),
-        accent: Color::hex(0x60a5fa),
+        bg: Color::hex(0x0c0c0d),
+        surface: Color::hex(0x1b1b1d),
+        row_hover: Color::hex(0x161618),
+        row_selected: Color::hex(0x232425),
+        pill_hover: Color::hex(0x1f2022),
+        chip_active: Color::hex(0x454648),
+        clip_badge_bg: Color::hex(0x252628),
+        clip_badge_sel_bg: Color::hex(0x363739),
+        clip_badge_fg: Color::hex(0xd4d6db),
+        kbd_bg: Color::hex(0x232426),
+        border: Color::hex(0x232426),
+        divider: Color::hex(0x202123),
+        text: Color::hex(0xf2f2f4),
+        text_muted: Color::hex(0x94969c),
+        text_dim: Color::hex(0x6b6d73),
+        accent: Color::hex(0x3b82f6),
         success: Color::hex(0x4ade80),
         danger: Color::hex(0xf87171),
+        syn_kw: Color::hex(0xf47067),
+        syn_type: Color::hex(0x6cb6ff),
+        syn_str: Color::hex(0x96d0ff),
+        syn_comment: Color::hex(0x768390),
         badge_tones: [
-            (Color::hex(0x1d293d), Color::hex(0x80b3f5)),
-            (Color::hex(0x1a2e29), Color::hex(0x63c7a7)),
-            (Color::hex(0x292136), Color::hex(0xbe95de)),
-            (Color::hex(0x31251a), Color::hex(0xe0ae6e)),
-            (Color::hex(0x332026), Color::hex(0xeb8d9e)),
-            (Color::hex(0x1b2b32), Color::hex(0x67ccd0)),
+            (Color::hex(0x1e3a5f), Color::hex(0x93c5fd)),
+            (Color::hex(0x163d34), Color::hex(0x6ee7b7)),
+            (Color::hex(0x332452), Color::hex(0xc4b5fd)),
+            (Color::hex(0x452b16), Color::hex(0xfcd34d)),
+            (Color::hex(0x471e2b), Color::hex(0xfda4af)),
+            (Color::hex(0x183945), Color::hex(0x67e8f9)),
         ],
     };
 
     const LIGHT: Palette = Palette {
-        bg: Color::hex(0xfafafa),
-        surface: Color::hex(0xf2f3f5),
-        row_hover: Color::hex(0xf0f1f4),
-        row_selected: Color::hex(0xe6e8ed),
-        pill_hover: Color::hex(0xe8eaef),
-        kbd_bg: Color::hex(0xededf1),
-        border: Color::hex(0xdcdde3),
-        divider: Color::hex(0xe6e7ec),
-        text: Color::hex(0x181a1f),
-        text_muted: Color::hex(0x646975),
-        text_dim: Color::hex(0x8f95a3),
+        bg: Color::hex(0xf4f4f5),
+        surface: Color::hex(0xebebec),
+        row_hover: Color::hex(0xededee),
+        row_selected: Color::hex(0xe5e5e7),
+        pill_hover: Color::hex(0xe8e8ea),
+        chip_active: Color::hex(0xd9d9dc),
+        clip_badge_bg: Color::hex(0xe3e3e6),
+        clip_badge_sel_bg: Color::hex(0xd5d5d8),
+        clip_badge_fg: Color::hex(0x4a4b4f),
+        kbd_bg: Color::hex(0xe9e9eb),
+        border: Color::hex(0xe0e0e2),
+        divider: Color::hex(0xe8e8ea),
+        text: Color::hex(0x141416),
+        text_muted: Color::hex(0x64656a),
+        text_dim: Color::hex(0x8e9096),
         accent: Color::hex(0x2563eb),
         success: Color::hex(0x15803d),
         danger: Color::hex(0xdc2626),
+        syn_kw: Color::hex(0xcf222e),
+        syn_type: Color::hex(0x0550ae),
+        syn_str: Color::hex(0x0a3069),
+        syn_comment: Color::hex(0x6e7781),
         badge_tones: [
-            (Color::hex(0xe3ecfc), Color::hex(0x245cc0)),
-            (Color::hex(0xdef2eb), Color::hex(0x147456)),
-            (Color::hex(0xede6fa), Color::hex(0x6c3da6)),
-            (Color::hex(0xf7edda), Color::hex(0x985b10)),
-            (Color::hex(0xfae5e9), Color::hex(0xb53551)),
-            (Color::hex(0xdeeff4), Color::hex(0x0f6b78)),
+            (Color::hex(0xdbeafe), Color::hex(0x1d4ed8)),
+            (Color::hex(0xd1fae5), Color::hex(0x047857)),
+            (Color::hex(0xede9fe), Color::hex(0x6d28d9)),
+            (Color::hex(0xfef3c7), Color::hex(0xb45309)),
+            (Color::hex(0xffe4e6), Color::hex(0xbe123c)),
+            (Color::hex(0xcffafe), Color::hex(0x0e7490)),
         ],
     };
 
@@ -704,7 +739,8 @@ impl Launcher {
         let mut trigger_update = false;
         let mut trigger_restart = false;
 
-        // 1. Seamless Switchblade/Tinycast top search bar (56px, exact 19px optical spine)
+        // 1. Seamless Switchblade top search bar (54px, 16px CJK-balanced type locked on SPINE_X)
+        let search_theme = search_input_theme(ui);
         ui.container(
             Style::row()
                 .w_fill()
@@ -715,25 +751,15 @@ impl Launcher {
         )
         .drag_window()
         .children(|ui| {
-            ui.container(
-                Style::row()
-                    .w(ROW_ICON_SIZE)
-                    .h(ROW_ICON_SIZE)
-                    .items_center()
-                    .justify_center(),
-            )
-            .children(|ui| {
-                ui.icon(IconName::Search).size(16).text_color(p.text_dim);
+            let input = ui.with_theme(search_theme, |ui| {
+                ui.text_input(&mut self.query)
+                    .placeholder("搜索应用")
+                    .unframed()
+                    .large()
+                    .autofocus()
+                    .w_fill()
+                    .response()
             });
-
-            let input = ui
-                .text_input(&mut self.query)
-                .placeholder("搜索应用")
-                .unframed()
-                .large()
-                .autofocus()
-                .w_fill()
-                .response();
 
             if std::mem::take(&mut self.need_focus) {
                 ui.focus(&input);
@@ -747,13 +773,13 @@ impl Launcher {
             }
 
             if !self.query.is_empty() {
-                ui.text(format!("{}", self.results.len()))
-                    .text_size(12)
+                ui.text(format!("{} 项", self.results.len()))
+                    .text_size(TYPE_META)
                     .text_color(p.text_dim);
             }
         });
 
-        // 2. Results list (zero scrollbar + soft bottom/top fade mask like Switchblade/Tinycast)
+        // 2. Results list (quiet section label on empty query + zero-border concentric pill)
         if self.results.is_empty() {
             ui.container(
                 Style::column()
@@ -763,9 +789,27 @@ impl Launcher {
                     .justify_center(),
             )
             .children(|ui| {
-                ui.text("无匹配应用").text_color(p.text_muted);
+                ui.text("无匹配应用")
+                    .text_size(TYPE_ROW)
+                    .text_color(p.text_muted);
             });
         } else {
+            let query_trimmed = self.query.trim().to_lowercase();
+            if query_trimmed.is_empty() {
+                let section = if self.running_xids.is_empty() {
+                    "应用"
+                } else {
+                    "常用"
+                };
+                ui.container(Style::row().w_fill().h(22).px(SPINE_X).items_center())
+                    .children(|ui| {
+                        ui.text(section)
+                            .text_size(TYPE_MICRO)
+                            .font_medium()
+                            .text_color(p.text_dim);
+                    });
+            }
+
             ui.container(Style::column().w_fill().h_fill().px(INSET_OUTER))
                 .children(|ui| {
                     let list_resp = ui
@@ -779,13 +823,17 @@ impl Launcher {
                             let is_running = self.running_xids.contains_key(&app.id);
                             let hover_armed = self.hover_armed;
                             let (badge_bg, badge_fg) = p.badge_colors(&app.id);
+                            // Keep list quiet like Switchblade/Tinycast: only show subtitle when
+                            // the user searched something not already obvious from the app name.
+                            let show_subtitle = !query_trimmed.is_empty()
+                                && !app.name_key.to_lowercase().contains(&query_trimmed);
 
                             let row_style = Style::row()
                                 .w_fill()
                                 .h(ROW_PILL_H)
                                 .px(PAD_INNER)
                                 .gap(10)
-                                .rounded(10)
+                                .rounded(12)
                                 .items_center()
                                 .justify_between()
                                 .bg(if is_selected { p.row_selected } else { p.bg });
@@ -806,7 +854,7 @@ impl Launcher {
                                                     Style::row().gap(10).items_center().w_fill(),
                                                 )
                                                 .children(|ui| {
-                                                    // Icon vertically dead-center; running dot anchored cleanly below
+                                                    // Concentric 22px icon centered in 36px pill (7px pad all around)
                                                     ui.container(
                                                         Style::row()
                                                             .w(ROW_ICON_SIZE)
@@ -840,7 +888,7 @@ impl Launcher {
                                                                 } else {
                                                                     ui.text(app_initial(&app.name))
                                                                         .text_size(11)
-                                                                        .font_semibold()
+                                                                        .font_medium()
                                                                         .text_color(badge_fg);
                                                                 }
                                                             });
@@ -852,23 +900,23 @@ impl Launcher {
                                                                     .absolute()
                                                                     .left(0)
                                                                     .right(0)
-                                                                    .bottom(1)
+                                                                    .bottom(1.5)
                                                                     .justify_center(),
                                                             )
                                                             .children(|ui| {
                                                                 ui.container(
                                                                     Style::row()
-                                                                        .w(3)
-                                                                        .h(3)
-                                                                        .rounded(2)
-                                                                        .bg(p.text_muted),
+                                                                        .w(2.5)
+                                                                        .h(2.5)
+                                                                        .rounded(1.5)
+                                                                        .bg(p.text_dim),
                                                                 )
                                                                 .children(|_| {});
                                                             });
                                                         }
                                                     });
 
-                                                    // Single-line: title + quiet inline subtitle aligned on baseline
+                                                    // Clean Regular weight title matching Switchblade (`weight: 0`)
                                                     ui.container(
                                                         Style::row()
                                                             .gap(8)
@@ -877,13 +925,14 @@ impl Launcher {
                                                     )
                                                     .children(|ui| {
                                                         ui.text(&app.name)
-                                                            .text_size(14)
-                                                            .font_medium()
+                                                            .text_size(TYPE_ROW)
                                                             .text_color(p.text);
-                                                        ui.text(&app.subtitle)
-                                                            .text_size(12.5)
-                                                            .text_color(p.text_dim)
-                                                            .truncate();
+                                                        if show_subtitle {
+                                                            ui.text(&app.subtitle)
+                                                                .text_size(TYPE_META)
+                                                                .text_color(p.text_dim)
+                                                                .truncate();
+                                                        }
                                                     });
                                                 });
                                             })
@@ -902,11 +951,9 @@ impl Launcher {
                     }
 
                     // Pointer-transparent fade masks when more rows exist above/below
-                    // (Switchblade `src/input/scroll.blood`: short bottom feather so the peeking
-                    // next row stays clearly readable instead of being erased).
                     let (has_above, has_below) = match ui.scroll_metrics(&list_resp) {
                         Some(m) => (m.offset > 2.0, m.offset < m.max_offset() - 2.0),
-                        None => (false, self.results.len() > 9),
+                        None => (false, self.results.len() > 8),
                     };
                     if has_above {
                         ui.container(
@@ -968,7 +1015,7 @@ impl Launcher {
                     }
                 }
                 _ => {
-                    ui.container(Style::row().h(28).px(PAD_INNER).items_center())
+                    ui.container(Style::row().h(28).pl(5).items_center())
                         .children(|ui| {
                             ui.icon(IconName::Flame).size(14).text_color(p.text_dim);
                         });
@@ -981,7 +1028,7 @@ impl Launcher {
                 .and_then(|&i| self.apps.get(i))
                 .is_some_and(|app| self.running_xids.contains_key(&app.id));
 
-            ui.container(Style::row().gap(4).items_center())
+            ui.container(Style::row().gap(10).items_center())
                 .children(|ui| {
                     if !self.results.is_empty() {
                         let action_label = if selected_running { "切换" } else { "打开" };
@@ -1076,12 +1123,14 @@ impl Launcher {
         let mut trigger_delete = delete_shortcut;
         let mut trigger_copy = false;
 
-        // 1. Header (56px, back arrow + unframed search field)
+        // 1. Header (54px, ChevronLeft ink locked to SPINE_X + 16px search field)
+        let search_theme = search_input_theme(ui);
         ui.container(
             Style::row()
                 .w_fill()
                 .h(HEADER_H)
-                .px(INSET_OUTER)
+                .pl(10)
+                .pr(SPINE_X)
                 .gap(8)
                 .items_center(),
         )
@@ -1092,13 +1141,15 @@ impl Launcher {
                     Style::row()
                         .w(28)
                         .h(28)
-                        .rounded(7)
+                        .rounded(8)
                         .items_center()
                         .justify_center(),
                 )
                 .hover(|s| s.bg(p.pill_hover))
                 .children_with_response(|ui| {
-                    ui.icon(IconName::ArrowLeft).size(15).text_color(p.text);
+                    ui.icon(IconName::ChevronLeft)
+                        .size(16)
+                        .text_color(p.text_muted);
                 });
             if back_resp.hovered() {
                 ui.set_cursor(CursorIcon::Pointer);
@@ -1107,14 +1158,15 @@ impl Launcher {
                 go_back = true;
             }
 
-            let input = ui
-                .text_input(&mut self.clip_query)
-                .placeholder("搜索剪贴板")
-                .unframed()
-                .large()
-                .autofocus()
-                .w_fill()
-                .response();
+            let input = ui.with_theme(search_theme, |ui| {
+                ui.text_input(&mut self.clip_query)
+                    .placeholder("搜索剪贴板")
+                    .unframed()
+                    .large()
+                    .autofocus()
+                    .w_fill()
+                    .response()
+            });
 
             if std::mem::take(&mut self.clip_need_focus) {
                 ui.focus(&input);
@@ -1130,29 +1182,29 @@ impl Launcher {
             }
         });
 
-        // 2. Borderless filter chips bar + item count (Switchblade `view_clipboard.blood`)
+        // 2. Borderless filter chips bar + item count (Switchblade `view_clipboard.blood`, locked to SPINE_X)
         ui.container(
             Style::row()
                 .w_fill()
-                .h(28)
-                .px(INSET_OUTER)
-                .pb(4)
+                .h(30)
+                .px(SPINE_X)
+                .pb(6)
                 .items_center()
                 .justify_between(),
         )
         .children(|ui| {
-            ui.container(Style::row().gap(4).items_center())
+            ui.container(Style::row().gap(6).items_center())
                 .children(|ui| {
                     for filter in ClipFilter::ALL {
                         let active = filter == self.clip_filter;
                         let mut style = Style::row()
-                            .h(22)
-                            .px(9)
-                            .rounded(11)
+                            .h(24)
+                            .px(10)
+                            .rounded(12)
                             .items_center()
                             .justify_center();
                         if active {
-                            style = style.bg(p.row_selected);
+                            style = style.bg(p.chip_active);
                         }
                         let (_, resp) = ui
                             .container(style)
@@ -1175,12 +1227,9 @@ impl Launcher {
                     }
                 });
 
-            ui.container(Style::row().px(PAD_INNER).items_center())
-                .children(|ui| {
-                    ui.text(format!("{} 项", self.clip_results.len()))
-                        .text_size(12)
-                        .text_color(p.text_dim);
-                });
+            ui.text(format!("{} 项", self.clip_results.len()))
+                .text_size(12)
+                .text_color(p.text_dim);
         });
 
         // 3. Split pane: 330px left list | 1px divider | right preview card + metadata
@@ -1213,7 +1262,7 @@ impl Launcher {
                     } else {
                         let list_resp = ui
                             .list(self.clip_results.len())
-                            .row_height(ROW_SLOT_H)
+                            .row_height(CLIP_ROW_SLOT_H)
                             .scrollbar(Scrollbar::Never)
                             .fill()
                             .show(|ui, idx| {
@@ -1223,16 +1272,18 @@ impl Launcher {
 
                                 let row_style = Style::row()
                                     .w_fill()
-                                    .h(ROW_PILL_H)
+                                    .h(CLIP_ROW_PILL_H)
                                     .px(PAD_INNER)
                                     .gap(9)
-                                    .rounded(10)
+                                    .rounded(11)
                                     .items_center()
                                     .justify_between()
                                     .bg(if is_selected { p.row_selected } else { p.bg });
 
                                 let (_, resp) = ui
-                                    .container(Style::row().w_fill().h(ROW_SLOT_H).items_center())
+                                    .container(
+                                        Style::row().w_fill().h(CLIP_ROW_SLOT_H).items_center(),
+                                    )
                                     .children(|ui| {
                                         ui.container(row_style)
                                             .hover(|s| {
@@ -1247,43 +1298,35 @@ impl Launcher {
                                                     Style::row().gap(9).items_center().w_fill(),
                                                 )
                                                 .children(|ui| {
-                                                    let (icon, bg, fg) = match item.kind {
-                                                        ClipKind::Link => (
-                                                            IconName::Link,
-                                                            p.badge_tones[0].0,
-                                                            p.badge_tones[0].1,
-                                                        ),
-                                                        ClipKind::Image => (
-                                                            IconName::Image,
-                                                            p.badge_tones[1].0,
-                                                            p.badge_tones[1].1,
-                                                        ),
-                                                        ClipKind::Code => (
-                                                            IconName::Code,
-                                                            p.badge_tones[2].0,
-                                                            p.badge_tones[2].1,
-                                                        ),
-                                                        ClipKind::Text => (
-                                                            IconName::FileText,
-                                                            p.kbd_bg,
-                                                            p.text_muted,
-                                                        ),
+                                                    // Unified neutral circular glyph badge matching Switchblade `clipboard.png`
+                                                    let icon = match item.kind {
+                                                        ClipKind::Link => IconName::Link,
+                                                        ClipKind::Image => IconName::Image,
+                                                        ClipKind::Code => IconName::Code,
+                                                        ClipKind::Text => IconName::FileText,
+                                                    };
+                                                    let badge_bg = if is_selected {
+                                                        p.clip_badge_sel_bg
+                                                    } else {
+                                                        p.clip_badge_bg
                                                     };
                                                     ui.container(
                                                         Style::row()
-                                                            .w(ROW_ICON_SIZE)
-                                                            .h(ROW_ICON_SIZE)
-                                                            .rounded(6)
+                                                            .w(CLIP_ICON_SIZE)
+                                                            .h(CLIP_ICON_SIZE)
+                                                            .rounded(CLIP_ICON_SIZE * 0.5)
                                                             .items_center()
                                                             .justify_center()
-                                                            .bg(bg),
+                                                            .bg(badge_bg),
                                                     )
                                                     .children(|ui| {
-                                                        ui.icon(icon).size(12).text_color(fg);
+                                                        ui.icon(icon)
+                                                            .size(12)
+                                                            .text_color(p.clip_badge_fg);
                                                     });
 
                                                     ui.text(item.list_title())
-                                                        .text_size(13)
+                                                        .text_size(TYPE_ROW)
                                                         .text_color(p.text)
                                                         .truncate()
                                                         .w_fill();
@@ -1344,29 +1387,32 @@ impl Launcher {
                     }
                 });
 
-            // Quiet 1px split-pane divider
-            ui.container(Style::column().w(1).h_fill().py(4).bg(p.divider))
-                .children(|_| {});
+            // Quiet 1px split-pane divider aligned with the top of the first pill and preview card
+            ui.container(Style::column().w(1).h_fill().pt(1).pb(4))
+                .children(|ui| {
+                    ui.container(Style::column().w(1).h_fill().bg(p.divider))
+                        .children(|_| {});
+                });
 
-            // Right preview & metadata pane (Switchblade: 16px after divider, ends on 19px right spine)
+            // Right preview & metadata pane: top flush with first row pill (`pt(1)` = (38 - 36)/2)
             ui.container(
                 Style::column()
                     .w_fill()
                     .h_fill()
                     .pl(16)
                     .pr(SPINE_X)
-                    .pt(2)
+                    .pt(1)
                     .pb(6)
-                    .gap(12),
+                    .gap(14),
             )
             .children(|ui| {
                 if let Some(item) = &selected_item {
-                    // Preview card (Switchblade `view_clipboard.blood`: borderless tonal surface)
+                    // Preview card (Switchblade `view_clipboard.blood`: fixed 216px borderless tonal surface)
                     ui.container(
                         Style::column()
                             .w_fill()
-                            .h_fill()
-                            .p(14)
+                            .h(CLIP_PREVIEW_H)
+                            .p(16)
                             .rounded(10)
                             .bg(p.surface),
                     )
@@ -1375,8 +1421,8 @@ impl Launcher {
                             if let Some(bmp) = self.clipboard.bitmap_for(item) {
                                 let (bw, bh) = bmp.size();
                                 let (bw, bh) = (bw as f32, bh as f32);
-                                let scale = (358.0_f32 / bw.max(1.0))
-                                    .min(198.0_f32 / bh.max(1.0))
+                                let scale = (352.0_f32 / bw.max(1.0))
+                                    .min(186.0_f32 / bh.max(1.0))
                                     .min(1.0_f32);
                                 let dw = (bw * scale).max(24.0);
                                 let dh = (bh * scale).max(24.0);
@@ -1410,26 +1456,26 @@ impl Launcher {
                                 .scrollbar(Scrollbar::Never)
                                 .style(Style::column().w_fill().h_fill())
                                 .children(|ui| {
-                                    let t = ui
-                                        .text(&preview)
-                                        .w_fill()
-                                        .text_size(12.5)
-                                        .line_height(19)
-                                        .text_color(p.text);
                                     if item.kind == ClipKind::Code {
-                                        t.mono();
+                                        render_highlighted_code(ui, p, &preview);
+                                    } else {
+                                        ui.text(&preview)
+                                            .w_fill()
+                                            .text_size(TYPE_META)
+                                            .line_height(19)
+                                            .text_color(p.text);
                                     }
                                 });
                         }
                     });
 
-                    // Quiet 2-column metadata rows (exact Switchblade pattern)
+                    // Quiet 2-column metadata rows (exact Switchblade pattern: muted label, crisp primary value)
                     let type_val = if item.pinned {
                         format!("{} · 已固定", item.kind.label())
                     } else {
                         item.kind.label().to_string()
                     };
-                    ui.container(Style::column().w_fill().gap(6).px(2))
+                    ui.container(Style::column().w_fill().gap(8).px(1))
                         .children(|ui| {
                             clip_meta_row(ui, p, "类型", &type_val);
                             clip_meta_row(ui, p, "大小", &item.size_label());
@@ -1452,7 +1498,7 @@ impl Launcher {
             });
         });
 
-        // 4. Unified floating footer (38px)
+        // 4. Unified floating footer (44px, Switchblade FOOTER_H)
         ui.container(
             Style::row()
                 .w_fill()
@@ -1466,11 +1512,13 @@ impl Launcher {
         .children(|ui| {
             ui.container(Style::row().h(28).px(PAD_INNER).gap(6).items_center())
                 .children(|ui| {
-                    ui.icon(IconName::Clipboard).size(13).text_color(p.text_dim);
-                    ui.text("剪贴板").text_size(12).text_color(p.text_dim);
+                    ui.icon(IconName::Clipboard)
+                        .size(13)
+                        .text_color(p.text_muted);
+                    ui.text("剪贴板").text_size(12).text_color(p.text_muted);
                 });
 
-            ui.container(Style::row().gap(4).items_center())
+            ui.container(Style::row().gap(10).items_center())
                 .children(|ui| {
                     if let Some(item) = &selected_item {
                         let pin_label = if item.pinned {
@@ -1543,329 +1591,253 @@ impl Launcher {
         let mut reload_now = false;
         let mut quit_now = false;
 
-        // 1. Header (matches Search bar 56px height & 12px outer inset)
+        // 1. Header (54px, ChevronLeft ink aligned on SPINE_X)
         ui.container(
             Style::row()
                 .w_fill()
                 .h(HEADER_H)
-                .px(INSET_OUTER)
+                .pl(10)
+                .pr(SPINE_X)
                 .items_center()
                 .justify_between(),
         )
         .drag_window()
         .children(|ui| {
-            let (_, back_resp) = ui
-                .container(
-                    Style::row()
-                        .h(28)
-                        .px(PAD_INNER)
-                        .gap(8)
-                        .rounded(7)
-                        .items_center(),
-                )
-                .hover(|s| s.bg(p.pill_hover))
-                .children_with_response(|ui| {
-                    ui.icon(IconName::ArrowLeft).size(15).text_color(p.text);
+            ui.container(Style::row().gap(8).items_center())
+                .children(|ui| {
+                    let (_, back_resp) = ui
+                        .container(
+                            Style::row()
+                                .w(28)
+                                .h(28)
+                                .rounded(8)
+                                .items_center()
+                                .justify_center(),
+                        )
+                        .hover(|s| s.bg(p.pill_hover))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::ChevronLeft)
+                                .size(16)
+                                .text_color(p.text_muted);
+                        });
+                    if back_resp.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if back_resp.clicked() {
+                        go_back = true;
+                    }
+
                     ui.text("设置")
-                        .text_size(14.5)
-                        .font_semibold()
+                        .text_size(15.5)
+                        .font_medium()
                         .text_color(p.text);
                 });
-            if back_resp.hovered() {
-                ui.set_cursor(CursorIcon::Pointer);
-            }
-            if back_resp.clicked() {
-                go_back = true;
-            }
 
-            ui.container(Style::row().px(PAD_INNER).items_center())
-                .children(|ui| {
-                    ui.text(format!("v{CURRENT_VERSION}"))
-                        .text_size(12)
-                        .text_color(p.text_dim);
-                });
+            ui.text(format!("v{CURRENT_VERSION}"))
+                .text_size(TYPE_META)
+                .text_color(p.text_dim);
         });
 
-        // 2. Clean macOS/Tinycast Form sections (label left, control right, no scrollbar)
+        // 2. Frameless Switchblade-style settings list (same 12/7/19 spine & circular icon badges)
         ui.scroll()
             .scrollbar(Scrollbar::Never)
-            .style(Style::column().w_fill().h_fill().px(SPINE_X).py(2).gap(14))
+            .style(Style::column().w_fill().h_fill().px(INSET_OUTER).gap(18))
             .children(|ui| {
                 // Section 1: 通用
-                ui.container(Style::column().w_fill().gap(6))
+                ui.container(Style::column().w_fill().gap(2))
                     .children(|ui| {
-                        ui.container(Style::row().px(4)).children(|ui| {
-                            ui.text("通用")
-                                .text_size(11.5)
-                                .font_medium()
-                                .text_color(p.text_dim);
+                        ui.container(Style::row().h(22).px(PAD_INNER).items_center())
+                            .children(|ui| {
+                                ui.text("通用")
+                                    .text_size(TYPE_MICRO)
+                                    .font_medium()
+                                    .text_color(p.text_dim);
+                            });
+
+                        // Row 1: Global Hotkey
+                        settings_row(ui, p, IconName::Keyboard, "全局快捷键", |ui| {
+                            if let Some(err) = &self.hotkey_error {
+                                ui.text(err).text_size(TYPE_META).text_color(p.danger);
+                            } else {
+                                let dot_color = match self.hotkey_status {
+                                    HotkeyStatus::Active => p.success,
+                                    HotkeyStatus::Taken => p.danger,
+                                    HotkeyStatus::Unavailable => p.text_dim,
+                                };
+                                ui.container(Style::row().w(5).h(5).rounded(2.5).bg(dot_color))
+                                    .children(|_| {});
+                            }
+                            let resp = ui
+                                .text_input(&mut self.hotkey_draft)
+                                .placeholder("alt-space")
+                                .small()
+                                .w(148)
+                                .response();
+                            if resp.focused()
+                                && let Some(cmd) = edit_cmd
+                            {
+                                apply_input_edit_cmd(ui, &resp, &mut self.hotkey_draft, cmd);
+                            }
+                            if resp.submitted() {
+                                apply_draft = true;
+                            }
+                            let valid = Shortcut::parse(self.hotkey_draft.trim()).is_some();
+                            let unchanged = self
+                                .hotkey_draft
+                                .trim()
+                                .eq_ignore_ascii_case(&self.config.hotkey);
+                            if ui
+                                .button("应用")
+                                .small()
+                                .disabled(!valid || unchanged)
+                                .clicked()
+                            {
+                                apply_draft = true;
+                            }
                         });
 
-                        ui.container(
-                            Style::column()
-                                .w_fill()
-                                .px(14)
-                                .rounded(10)
-                                .bg(p.surface)
-                                .border(1, p.border),
-                        )
-                        .children(|ui| {
-                            // Row 1: Global Hotkey
-                            ui.container(
-                                Style::row().w_fill().h(44).items_center().justify_between(),
-                            )
-                            .children(|ui| {
-                                ui.container(Style::row().gap(8).items_center())
-                                    .children(|ui| {
-                                        ui.text("全局快捷键").text_color(p.text);
-                                        let dot_color = match self.hotkey_status {
-                                            HotkeyStatus::Active => p.success,
-                                            HotkeyStatus::Taken => p.danger,
-                                            HotkeyStatus::Unavailable => p.text_dim,
-                                        };
-                                        ui.container(
-                                            Style::row().w(6).h(6).rounded(3).bg(dot_color),
-                                        )
-                                        .children(|_| {});
-                                        if let Some(err) = &self.hotkey_error {
-                                            ui.text(err).text_size(11).text_color(p.danger);
-                                        }
-                                    });
+                        // Row 2: Appearance
+                        settings_row(ui, p, IconName::Palette, "外观", |ui| {
+                            let mut mode = self.config.theme;
+                            if ui.segmented(&mut mode).small().children(|s| {
+                                s.item(ThemeMode::System, "跟随系统");
+                                s.item(ThemeMode::Light, "浅色");
+                                s.item(ThemeMode::Dark, "深色");
+                            }) {
+                                self.config.theme = mode;
+                                self.config.save();
+                                ui.set_appearance(mode.into());
+                            }
+                        });
 
-                                ui.container(Style::row().gap(6).items_center())
-                                    .children(|ui| {
-                                        let resp = ui
-                                            .text_input(&mut self.hotkey_draft)
-                                            .placeholder("alt-space")
-                                            .small()
-                                            .w(150)
-                                            .response();
-                                        if resp.focused()
-                                            && let Some(cmd) = edit_cmd
-                                        {
-                                            apply_input_edit_cmd(
-                                                ui,
-                                                &resp,
-                                                &mut self.hotkey_draft,
-                                                cmd,
-                                            );
-                                        }
-                                        if resp.submitted() {
-                                            apply_draft = true;
-                                        }
-                                        let valid =
-                                            Shortcut::parse(self.hotkey_draft.trim()).is_some();
-                                        let unchanged = self
-                                            .hotkey_draft
-                                            .trim()
-                                            .eq_ignore_ascii_case(&self.config.hotkey);
-                                        if ui
-                                            .button("应用")
-                                            .small()
-                                            .outline()
-                                            .disabled(!valid || unchanged)
-                                            .clicked()
-                                        {
-                                            apply_draft = true;
-                                        }
-                                    });
-                            });
-
-                            inset_divider(ui, p);
-
-                            // Row 2: Appearance
-                            ui.container(
-                                Style::row().w_fill().h(44).items_center().justify_between(),
-                            )
-                            .children(|ui| {
-                                ui.text("外观").text_color(p.text);
-                                let mut mode = self.config.theme;
-                                if ui.segmented(&mut mode).small().children(|s| {
-                                    s.item(ThemeMode::System, "跟随系统");
-                                    s.item(ThemeMode::Light, "浅色");
-                                    s.item(ThemeMode::Dark, "深色");
-                                }) {
-                                    self.config.theme = mode;
-                                    self.config.save();
-                                    ui.set_appearance(mode.into());
-                                }
-                            });
-
-                            inset_divider(ui, p);
-
-                            // Row 3: Launch at login
-                            ui.container(
-                                Style::row().w_fill().h(44).items_center().justify_between(),
-                            )
-                            .children(|ui| {
-                                ui.text("开机自启").text_color(p.text);
-                                if ui.switch(&mut self.autostart, "").response().changed() {
-                                    install::set_autostart(self.autostart);
-                                }
-                            });
+                        // Row 3: Launch at login
+                        // Constrain to switch track width (36px) so cpui's empty-label gap (8px)
+                        // does not indent the switch from the right spine.
+                        settings_row(ui, p, IconName::Rocket, "开机自启", |ui| {
+                            ui.container(Style::row().w(36).items_center())
+                                .children(|ui| {
+                                    if ui.switch(&mut self.autostart, "").response().changed() {
+                                        install::set_autostart(self.autostart);
+                                    }
+                                });
                         });
                     });
 
                 // Section 2: 更新与网络
-                ui.container(Style::column().w_fill().gap(6))
+                ui.container(Style::column().w_fill().gap(2))
                     .children(|ui| {
-                        ui.container(Style::row().px(4)).children(|ui| {
-                            ui.text("更新与网络")
-                                .text_size(11.5)
-                                .font_medium()
-                                .text_color(p.text_dim);
+                        ui.container(Style::row().h(22).px(PAD_INNER).items_center())
+                            .children(|ui| {
+                                ui.text("更新与网络")
+                                    .text_size(TYPE_MICRO)
+                                    .font_medium()
+                                    .text_color(p.text_dim);
+                            });
+
+                        // Row 1: Update Mode
+                        settings_row(ui, p, IconName::Refresh, "更新方式", |ui| {
+                            if self.updater.kind == InstallKind::UserWritable {
+                                let mut mode = self.config.update_mode;
+                                if ui.segmented(&mut mode).small().children(|s| {
+                                    s.item(UpdateMode::Manual, "手动确认");
+                                    s.item(UpdateMode::Auto, "自动更新");
+                                }) {
+                                    self.config.update_mode = mode;
+                                    self.config.save();
+                                    if mode == UpdateMode::Auto
+                                        && let UpdateState::Available(info) =
+                                            self.updater.state.clone()
+                                    {
+                                        self.updater.start_download(
+                                            info,
+                                            self.config.proxy.clone(),
+                                            ui.waker(),
+                                        );
+                                    }
+                                }
+                            } else {
+                                ui.badge("RPM · 授权更新");
+                            }
                         });
 
-                        ui.container(
-                            Style::column()
-                                .w_fill()
-                                .px(14)
-                                .rounded(10)
-                                .bg(p.surface)
-                                .border(1, p.border),
-                        )
-                        .children(|ui| {
-                            // Row 1: Update Mode
-                            ui.container(
-                                Style::row().w_fill().h(44).items_center().justify_between(),
-                            )
-                            .children(|ui| {
-                                ui.text("更新方式").text_color(p.text);
-                                if self.updater.kind == InstallKind::UserWritable {
-                                    let mut mode = self.config.update_mode;
-                                    if ui.segmented(&mut mode).small().children(|s| {
-                                        s.item(UpdateMode::Manual, "手动确认");
-                                        s.item(UpdateMode::Auto, "自动更新");
-                                    }) {
-                                        self.config.update_mode = mode;
-                                        self.config.save();
-                                        if mode == UpdateMode::Auto
-                                            && let UpdateState::Available(info) =
-                                                self.updater.state.clone()
-                                        {
-                                            self.updater.start_download(
-                                                info,
-                                                self.config.proxy.clone(),
-                                                ui.waker(),
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    ui.badge("RPM · 授权更新");
+                        // Row 2: Version & Check
+                        settings_row(ui, p, IconName::Download, "检查更新", |ui| {
+                            match &self.updater.state {
+                                UpdateState::Idle => {}
+                                UpdateState::Checking => {
+                                    ui.spinner().size(12);
+                                    ui.text("检查中…")
+                                        .text_size(TYPE_META)
+                                        .text_color(p.text_muted);
                                 }
-                            });
-
-                            inset_divider(ui, p);
-
-                            // Row 2: Version & Check
-                            ui.container(
-                                Style::row().w_fill().h(44).items_center().justify_between(),
-                            )
-                            .children(|ui| {
-                                ui.container(Style::row().gap(8).items_center())
-                                    .children(|ui| {
-                                        ui.text("检查更新").text_color(p.text);
-                                        match &self.updater.state {
-                                            UpdateState::Idle => {}
-                                            UpdateState::Checking => {
-                                                ui.spinner().size(12);
-                                                ui.text("检查中…")
-                                                    .text_size(12)
-                                                    .text_color(p.text_muted);
-                                            }
-                                            UpdateState::UpToDate => {
-                                                ui.text("已是最新")
-                                                    .text_size(12)
-                                                    .text_color(p.text_muted);
-                                            }
-                                            UpdateState::Available(info) => {
-                                                ui.text(format!("发现 v{}", info.version))
-                                                    .text_size(12)
-                                                    .text_color(p.accent);
-                                            }
-                                            UpdateState::Downloading(ver) => {
-                                                ui.spinner().size(12);
-                                                ui.text(format!("下载 v{ver}…"))
-                                                    .text_size(12)
-                                                    .text_color(p.text_muted);
-                                            }
-                                            UpdateState::ReadyToRestart(ver) => {
-                                                ui.text(format!("v{ver} 已就绪"))
-                                                    .text_size(12)
-                                                    .text_color(p.success);
-                                            }
-                                            UpdateState::Error(err) => {
-                                                ui.text(err).text_size(12).text_color(p.danger);
-                                            }
-                                        }
-                                    });
-
-                                match &self.updater.state {
-                                    UpdateState::Available(_) => {
-                                        if ui.button("立即更新").small().primary().clicked() {
-                                            download_now = true;
-                                        }
-                                    }
-                                    UpdateState::ReadyToRestart(_) => {
-                                        if ui.button("重启生效").small().primary().clicked() {
-                                            restart_now = true;
-                                        }
-                                    }
-                                    UpdateState::Checking | UpdateState::Downloading(_) => {
-                                        ui.button("检查").small().outline().disabled(true);
-                                    }
-                                    _ => {
-                                        if ui.button("检查").small().outline().clicked() {
-                                            check_now = true;
-                                        }
+                                UpdateState::UpToDate => {
+                                    ui.text("已是最新")
+                                        .text_size(TYPE_META)
+                                        .text_color(p.text_muted);
+                                }
+                                UpdateState::Available(info) => {
+                                    ui.text(format!("发现 v{}", info.version))
+                                        .text_size(TYPE_META)
+                                        .text_color(p.accent);
+                                }
+                                UpdateState::Downloading(ver) => {
+                                    ui.spinner().size(12);
+                                    ui.text(format!("下载 v{ver}…"))
+                                        .text_size(TYPE_META)
+                                        .text_color(p.text_muted);
+                                }
+                                UpdateState::ReadyToRestart(ver) => {
+                                    ui.text(format!("v{ver} 已就绪"))
+                                        .text_size(TYPE_META)
+                                        .text_color(p.success);
+                                }
+                                UpdateState::Error(err) => {
+                                    ui.text(err).text_size(TYPE_META).text_color(p.danger);
+                                }
+                            }
+                            match &self.updater.state {
+                                UpdateState::Available(_) => {
+                                    if ui.button("立即更新").small().primary().clicked() {
+                                        download_now = true;
                                     }
                                 }
-                            });
+                                UpdateState::ReadyToRestart(_) => {
+                                    if ui.button("重启生效").small().primary().clicked() {
+                                        restart_now = true;
+                                    }
+                                }
+                                UpdateState::Checking | UpdateState::Downloading(_) => {
+                                    ui.button("检查").small().disabled(true);
+                                }
+                                _ => {
+                                    if ui.button("检查").small().clicked() {
+                                        check_now = true;
+                                    }
+                                }
+                            }
+                        });
 
-                            inset_divider(ui, p);
-
-                            // Row 3: Proxy
-                            ui.container(
-                                Style::row().w_fill().h(44).items_center().justify_between(),
-                            )
-                            .children(|ui| {
-                                ui.text("网络代理").text_color(p.text);
-                                ui.container(Style::row().gap(6).items_center())
-                                    .children(|ui| {
-                                        let placeholder =
-                                            self.proxy_summary.as_deref().unwrap_or("跟随系统");
-                                        let resp = ui
-                                            .text_input(&mut self.proxy_draft)
-                                            .placeholder(placeholder)
-                                            .small()
-                                            .w(240)
-                                            .response();
-                                        if resp.focused()
-                                            && let Some(cmd) = edit_cmd
-                                        {
-                                            apply_input_edit_cmd(
-                                                ui,
-                                                &resp,
-                                                &mut self.proxy_draft,
-                                                cmd,
-                                            );
-                                        }
-                                        if resp.submitted() {
-                                            apply_proxy = true;
-                                        }
-                                        let unchanged =
-                                            self.proxy_draft.trim() == self.config.proxy;
-                                        if ui
-                                            .button("保存")
-                                            .small()
-                                            .outline()
-                                            .disabled(unchanged)
-                                            .clicked()
-                                        {
-                                            apply_proxy = true;
-                                        }
-                                    });
-                            });
+                        // Row 3: Proxy
+                        settings_row(ui, p, IconName::Globe, "网络代理", |ui| {
+                            let placeholder = self.proxy_summary.as_deref().unwrap_or("跟随系统");
+                            let resp = ui
+                                .text_input(&mut self.proxy_draft)
+                                .placeholder(placeholder)
+                                .small()
+                                .w(240)
+                                .response();
+                            if resp.focused()
+                                && let Some(cmd) = edit_cmd
+                            {
+                                apply_input_edit_cmd(ui, &resp, &mut self.proxy_draft, cmd);
+                            }
+                            if resp.submitted() {
+                                apply_proxy = true;
+                            }
+                            let unchanged = self.proxy_draft.trim() == self.config.proxy;
+                            if ui.button("保存").small().disabled(unchanged).clicked() {
+                                apply_proxy = true;
+                            }
                         });
                     });
             });
@@ -1882,7 +1854,7 @@ impl Launcher {
         )
         .drag_window()
         .children(|ui| {
-            ui.container(Style::row().gap(4).items_center())
+            ui.container(Style::row().gap(6).items_center())
                 .children(|ui| {
                     if footer_action(ui, p, "刷新应用", &[], Some(IconName::Refresh), None) {
                         reload_now = true;
@@ -2263,21 +2235,230 @@ fn load_all_entries() -> Vec<AppEntry> {
     entries
 }
 
+fn search_input_theme(ui: &Ui<'_>) -> Theme {
+    let mut t = ui.theme();
+    // `TextInput::large()` renders at `theme.font_size + 1.0` -> 16.0px (visually balanced for CJK).
+    t.font_size = TYPE_HEADER - 1.0;
+    t
+}
+
+fn settings_row(
+    ui: &mut Ui<'_>,
+    p: &Palette,
+    icon: IconName,
+    label: &str,
+    control: impl FnOnce(&mut Ui<'_>),
+) {
+    ui.container(
+        Style::row()
+            .w_fill()
+            .h(40)
+            .px(PAD_INNER)
+            .rounded(12)
+            .items_center()
+            .justify_between(),
+    )
+    .hover(|s| s.bg(p.row_hover))
+    .children(|ui| {
+        ui.container(Style::row().gap(10).items_center())
+            .children(|ui| {
+                ui.container(
+                    Style::row()
+                        .w(CLIP_ICON_SIZE)
+                        .h(CLIP_ICON_SIZE)
+                        .rounded(CLIP_ICON_SIZE * 0.5)
+                        .items_center()
+                        .justify_center()
+                        .bg(p.clip_badge_bg),
+                )
+                .children(|ui| {
+                    ui.icon(icon).size(12).text_color(p.clip_badge_fg);
+                });
+                ui.text(label).text_size(TYPE_ROW).text_color(p.text);
+            });
+
+        ui.container(Style::row().gap(8).items_center())
+            .children(control);
+    });
+}
+
+fn render_highlighted_code(ui: &mut Ui<'_>, p: &Palette, code: &str) {
+    ui.rich_text::<()>(|t| {
+        let bytes = code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let ch = code[i..].chars().next().unwrap();
+            // Line comment `// ...` or `# ...` (not inside word)
+            if code[i..].starts_with("//")
+                || (ch == '#' && (i == 0 || bytes[i - 1] == b'\n' || bytes[i - 1] == b' '))
+            {
+                let end = code[i..].find('\n').map_or(bytes.len(), |n| i + n);
+                t.text(&code[i..end]).mono().text_color(p.syn_comment);
+                i = end;
+                continue;
+            }
+            // Quoted string `"..."` or `'...'`
+            if ch == '"' || ch == '\'' {
+                let quote = ch;
+                let mut end = i + ch.len_utf8();
+                let mut escaped = false;
+                while end < bytes.len() {
+                    let c = code[end..].chars().next().unwrap();
+                    end += c.len_utf8();
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == quote || c == '\n' {
+                        break;
+                    }
+                }
+                t.text(&code[i..end]).mono().text_color(p.syn_str);
+                i = end;
+                continue;
+            }
+            // Identifier / keyword / type
+            if ch.is_ascii_alphabetic() || ch == '_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &code[start..i];
+                let color = if is_code_keyword(word) {
+                    p.syn_kw
+                } else if is_code_type(word) {
+                    p.syn_type
+                } else {
+                    p.text
+                };
+                t.text(word).mono().text_color(color);
+                continue;
+            }
+            // Number literal
+            if ch.is_ascii_digit() {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                }
+                t.text(&code[start..i]).mono().text_color(p.syn_type);
+                continue;
+            }
+            // Run of non-token punctuation / whitespace
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let next = code[i..].chars().next().unwrap();
+                if next.is_ascii_alphanumeric()
+                    || next == '_'
+                    || next == '"'
+                    || next == '\''
+                    || next == '#'
+                    || code[i..].starts_with("//")
+                {
+                    break;
+                }
+                i += next.len_utf8();
+            }
+            t.text(&code[start..i]).mono().text_color(p.text);
+        }
+    })
+    .w_fill()
+    .text_size(12.0)
+    .line_height(19);
+}
+
+fn is_code_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "pub"
+            | "const"
+            | "static"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "type"
+            | "use"
+            | "mod"
+            | "if"
+            | "else"
+            | "match"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "async"
+            | "await"
+            | "in"
+            | "as"
+            | "where"
+            | "def"
+            | "class"
+            | "import"
+            | "from"
+            | "function"
+            | "var"
+            | "export"
+            | "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "ORDER"
+            | "BY"
+            | "LIMIT"
+            | "JOIN"
+            | "AND"
+            | "OR"
+    )
+}
+
+fn is_code_type(word: &str) -> bool {
+    matches!(
+        word,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+            | "str"
+            | "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Self"
+            | "true"
+            | "false"
+            | "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+    )
+}
+
 fn clip_meta_row(ui: &mut Ui<'_>, p: &Palette, label: &str, value: &str) {
     ui.container(Style::row().w_fill().items_center().justify_between())
         .children(|ui| {
-            ui.text(label).text_size(12).text_color(p.text_dim);
-            ui.text(value).text_size(12).text_color(p.text_muted);
+            ui.text(label).text_size(TYPE_META).text_color(p.text_muted);
+            ui.text(value).text_size(TYPE_META).text_color(p.text);
         });
 }
 
-fn inset_divider(ui: &mut Ui<'_>, p: &Palette) {
-    ui.container(Style::row().w_fill().h(1).bg(p.divider))
-        .children(|_| {});
-}
-
-/// Keycap chip modeled after Switchblade (`design.blood`: 20px, 5.5r, UI sans 11.5px)
-/// and Tinycast (`KeyCapChip.swift`: proportional UI font, optical drop for `↵`).
+/// Borderless keycap chip modeled after Switchblade (`design.blood`: 20px, 5.5r, UI sans 11px).
 fn keycap(ui: &mut Ui<'_>, p: &Palette, key: &str) {
     let single_glyph = key.chars().count() == 1;
     let mut box_style = Style::row()
@@ -2285,15 +2466,18 @@ fn keycap(ui: &mut Ui<'_>, p: &Palette, key: &str) {
         .rounded(5.5)
         .items_center()
         .justify_center()
-        .bg(p.kbd_bg)
-        .border(1, p.border);
+        .bg(p.kbd_bg);
     if single_glyph {
         box_style = box_style.w(20);
     } else {
         box_style = box_style.px(6);
     }
+    // Optical lift for baseline-anchored punctuation like `,` inside a square keycap.
+    if key == "," || key == "." {
+        box_style = box_style.pb(3);
+    }
     ui.container(box_style).children(|ui| {
-        ui.text(key).text_size(11.5).text_color(p.text_muted);
+        ui.text(key).text_size(TYPE_MICRO).text_color(p.text_muted);
     });
 }
 
@@ -2305,6 +2489,7 @@ fn footer_action(
     icon: Option<IconName>,
     text_color: Option<Color>,
 ) -> bool {
+    let emphasized = text_color.is_some();
     let color = text_color.unwrap_or(p.text_muted);
     let (_, resp) = ui
         .container(
@@ -2321,7 +2506,12 @@ fn footer_action(
             if let Some(ic) = icon {
                 ui.icon(ic).size(13).text_color(color);
             }
-            ui.text(label).text_size(12).text_color(color);
+            let t = ui.text(label).text_size(TYPE_META).text_color(color);
+            if emphasized {
+                t.font_medium();
+            } else {
+                drop(t);
+            }
             if !keys.is_empty() {
                 ui.container(Style::row().gap(3).items_center())
                     .children(|ui| {
@@ -2350,17 +2540,21 @@ fn flint_themes() -> (Theme, Theme) {
         .with_font_size(14.0);
     light.background = Palette::LIGHT.bg;
     light.surface = Color::hex(0xffffff);
-    light.muted = Color::hex(0xe5e7ec);
-    light.border = Palette::LIGHT.border;
+    light.muted = Color::hex(0xe8e8ea);
+    light.muted_foreground = Palette::LIGHT.text_dim;
+    light.secondary = Color::hex(0xe6e6e8);
+    light.border = Color::hex(0xdadadc);
     light.accent_foreground = Color::hex(0xffffff);
 
     let mut dark = Theme::dark()
         .with_accent(Color::hex(0x3b82f6))
         .with_font_size(14.0);
     dark.background = Palette::DARK.bg;
-    dark.surface = Color::hex(0x262932);
-    dark.muted = Color::hex(0x111214);
-    dark.border = Palette::DARK.border;
+    dark.surface = Color::hex(0x1b1b1d);
+    dark.muted = Color::hex(0x18181b);
+    dark.muted_foreground = Palette::DARK.text_dim;
+    dark.secondary = Color::hex(0x232426);
+    dark.border = Color::hex(0x2e2f33);
     dark.accent_foreground = Color::hex(0xffffff);
 
     (light, dark)
