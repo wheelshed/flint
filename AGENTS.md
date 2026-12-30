@@ -7,8 +7,8 @@
 
 ## 基调与参考
 
-- **代码实现**参考 [cpui](https://github.com/DEEIX-AI/cpui) 与 [Winc](https://github.com/DEEIX-AI/Winc)：控件能力、Theme token、X11/XIM 兼容等直接查实际源码，不靠猜测。
-- **UI 与交互**参考 [Tinycast](https://github.com/abue-ammar/tinycast) 与 [Switchblade](https://github.com/anomalyco/switchblade)：改动前必须真实对照它们的源码、截图或实际运行表现；改完后渲染 Flint 的 2× 深/浅色截图实际核验，不拍脑袋画 UI。
+- **视觉体系与组件实现**统一对齐 [CPUI](https://github.com/DEEIX-AI/cpui) 原生组件规范与 [Winc](https://github.com/DEEIX-AI/Winc) 设计语言（深色「Winc 夜航」`#1B1E24`、浅色「Winc 晴昼」`#FBFBFC`、带柔和蓝色调选中行、OKLCH 语法色、`r=8` 分组卡与 `r=6` 原生控件）：控件能力、Theme token、X11/XIM 兼容等直接查实际源码，不靠猜测，不手写与原生 CPUI 冲突的异形控件。
+- **启动器交互与信息结构**参考 [Tinycast](https://github.com/abue-ammar/tinycast) 与 [Switchblade](https://github.com/anomalyco/switchblade) 的高效命令面板结构：改完后必须渲染 Flint 的 2× 深/浅色截图实际核验，不拍脑袋画 UI。
 
 ## 提交前验证
 

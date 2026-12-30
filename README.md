@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/flint.svg" width="72" height="72" alt="Flint" />
   <h1>Flint</h1>
-  <p>轻量、原生的 Linux 应用启动器。</p>
+  <p>轻量、原生的 Linux 应用启动器，纯 CPU 渲染，无 GPU 与老旧系统同样流畅。</p>
   <p>
     <a href="https://github.com/wheelshed/flint/actions/workflows/ci.yml"><img src="https://github.com/wheelshed/flint/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License" /></a>

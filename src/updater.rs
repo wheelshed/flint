@@ -23,6 +23,7 @@ const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/wheelshed/flint/releases
 const ASSET_TARBALL: &str = "flint-linux-x86_64.tar.gz";
 const ASSET_SHA256: &str = "flint-linux-x86_64.tar.gz.sha256";
 const ASSET_RPM: &str = "flint-linux-x86_64.rpm";
+const ASSET_RPM_SHA256: &str = "flint-linux-x86_64.rpm.sha256";
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
@@ -30,6 +31,7 @@ pub struct ReleaseInfo {
     pub tarball_url: Option<String>,
     pub sha256_url: Option<String>,
     pub rpm_url: Option<String>,
+    pub rpm_sha256_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +208,7 @@ fn fetch_latest_release(proxy_cfg: &ProxyConfig) -> Result<Option<ReleaseInfo>, 
         tarball_url: Some(format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{ASSET_TARBALL}")),
         sha256_url: Some(format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{ASSET_SHA256}")),
         rpm_url: Some(format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{ASSET_RPM}")),
+        rpm_sha256_url: Some(format!("{RELEASE_DOWNLOAD_BASE}/{tag}/{ASSET_RPM_SHA256}")),
     }))
 }
 
@@ -284,6 +287,12 @@ fn download_and_install_rpm(info: &ReleaseInfo, proxy_cfg: &ProxyConfig) -> Resu
     let result = (|| -> Result<String, String> {
         let rpm_path = tmp_dir.join(ASSET_RPM);
         curl_download(rpm_url, &rpm_path, proxy_cfg)?;
+
+        if let Some(sha_url) = &info.rpm_sha256_url {
+            let sha_path = tmp_dir.join(ASSET_RPM_SHA256);
+            curl_download(sha_url, &sha_path, proxy_cfg)?;
+            verify_sha256(&tmp_dir, &sha_path)?;
+        }
 
         let rpm_str = rpm_path.to_str().unwrap_or_default();
         let status = Command::new("pkexec")

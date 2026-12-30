@@ -744,12 +744,17 @@ mod linux_watcher {
                     && notify.selection == atoms.clipboard
                     && notify.owner != x11rb::NONE
                     && notify.owner != win
-                    && let Some(item) = capture_clipboard(&conn, win, &atoms)
                 {
-                    if tx.send(item).is_err() {
-                        return;
+                    let mut retry = true;
+                    while retry {
+                        retry = false;
+                        if let Some(item) = capture_clipboard(&conn, win, &atoms, &mut retry) {
+                            if tx.send(item).is_err() {
+                                return;
+                            }
+                            waker.wake();
+                        }
                     }
-                    waker.wake();
                 }
             }
         } else {
@@ -773,7 +778,8 @@ mod linux_watcher {
                     if ts != 0 {
                         last_ts = ts;
                     }
-                    if let Some(item) = capture_clipboard(&conn, win, &atoms) {
+                    let mut unused_retry = false;
+                    if let Some(item) = capture_clipboard(&conn, win, &atoms, &mut unused_retry) {
                         if tx.send(item).is_err() {
                             return;
                         }
@@ -785,7 +791,8 @@ mod linux_watcher {
     }
 
     fn query_timestamp(conn: &RustConnection, win: Window, atoms: &Atoms) -> Option<u32> {
-        let bytes = request_selection(conn, win, atoms, atoms.timestamp, 16)?;
+        let mut ignored = false;
+        let bytes = request_selection(conn, win, atoms, atoms.timestamp, 16, &mut ignored)?;
         if bytes.len() >= 4 {
             Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         } else {
@@ -793,8 +800,14 @@ mod linux_watcher {
         }
     }
 
-    fn capture_clipboard(conn: &RustConnection, win: Window, atoms: &Atoms) -> Option<ClipEvent> {
-        let targets_raw = request_selection(conn, win, atoms, atoms.targets, 64 * 1024)?;
+    fn capture_clipboard(
+        conn: &RustConnection,
+        win: Window,
+        atoms: &Atoms,
+        owner_changed: &mut bool,
+    ) -> Option<ClipEvent> {
+        let targets_raw =
+            request_selection(conn, win, atoms, atoms.targets, 64 * 1024, owner_changed)?;
         let targets: Vec<Atom> = targets_raw
             .as_chunks::<4>()
             .0
@@ -809,7 +822,14 @@ mod linux_watcher {
         }
 
         if targets.contains(&atoms.image_png)
-            && let Some(png) = request_selection(conn, win, atoms, atoms.image_png, MAX_IMAGE_BYTES)
+            && let Some(png) = request_selection(
+                conn,
+                win,
+                atoms,
+                atoms.image_png,
+                MAX_IMAGE_BYTES,
+                owner_changed,
+            )
             && png.starts_with(b"\x89PNG")
         {
             return Some(ClipEvent::Image(png));
@@ -823,7 +843,7 @@ mod linux_watcher {
             None
         }?;
 
-        let raw = request_selection(conn, win, atoms, text_target, MAX_TEXT_BYTES)?;
+        let raw = request_selection(conn, win, atoms, text_target, MAX_TEXT_BYTES, owner_changed)?;
         let text = String::from_utf8(raw).ok()?;
         if text.trim().is_empty() {
             return None;
@@ -837,6 +857,7 @@ mod linux_watcher {
         atoms: &Atoms,
         target: Atom,
         max_bytes: usize,
+        owner_changed: &mut bool,
     ) -> Option<Vec<u8>> {
         let _ = conn.delete_property(win, atoms.property);
         conn.convert_selection(win, atoms.clipboard, target, atoms.property, CURRENT_TIME)
@@ -854,6 +875,13 @@ mod linux_watcher {
                         return None;
                     }
                     break;
+                }
+                Some(Event::XfixesSelectionNotify(notify))
+                    if notify.selection == atoms.clipboard
+                        && notify.owner != x11rb::NONE
+                        && notify.owner != win =>
+                {
+                    *owner_changed = true;
                 }
                 Some(_) => continue,
                 None => std::thread::sleep(Duration::from_millis(5)),
@@ -898,6 +926,9 @@ mod linux_watcher {
                             .ok()?
                             .reply()
                             .ok()?;
+                        if part.bytes_after > 0 {
+                            return None;
+                        }
                         if part.value.is_empty() {
                             return Some(buf);
                         }
@@ -907,13 +938,20 @@ mod linux_watcher {
                         buf.extend_from_slice(&part.value);
                         chunk_deadline = Instant::now() + Duration::from_millis(800);
                     }
+                    Some(Event::XfixesSelectionNotify(notify))
+                        if notify.selection == atoms.clipboard
+                            && notify.owner != x11rb::NONE
+                            && notify.owner != win =>
+                    {
+                        *owner_changed = true;
+                    }
                     Some(_) => continue,
                     None => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
         }
 
-        if reply.value.len() > max_bytes {
+        if reply.bytes_after > 0 || reply.value.len() > max_bytes {
             return None;
         }
         Some(reply.value)

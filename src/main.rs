@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use cpui::{
     App, AppControl, Bitmap, Color, CursorIcon, FontSet, FontSpec, Gradient, IconName, Key,
-    Options, Scrollbar, Shortcut, Style, Theme, Ui, Window,
+    KeyCode, Options, Scrollbar, Shortcut, Style, Theme, Ui, Window,
 };
 use cpui_desktop::{
     Acquired, Event, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
@@ -49,9 +49,11 @@ const CLIP_ROW_PILL_H: f32 = 36.0;
 const CLIP_ICON_SIZE: f32 = 22.0;
 /// Switchblade `view_clipboard.blood`: fixed preview card height so metadata keeps breathing room above footer.
 const CLIP_PREVIEW_H: f32 = 216.0;
-/// Unified 4-step CJK-balanced typography scale across all 3 views.
+/// Unified 4-step integer typography scale aligned with Forge (`render.rs`: 15/13/12/11)
+/// plus a 16px CJK-balanced command search bar.
 const TYPE_HEADER: f32 = 16.0;
-const TYPE_ROW: f32 = 13.5;
+const TYPE_TITLE: f32 = 15.0;
+const TYPE_ROW: f32 = 13.0;
 const TYPE_META: f32 = 12.0;
 const TYPE_MICRO: f32 = 11.0;
 /// Switchblade `design.blood`: left split list column width in Clipboard History.
@@ -76,15 +78,17 @@ enum HotkeyStatus {
     Unavailable,
 }
 
-/// Neutral graphite / warm-light surface ladder sampled directly from Switchblade 0.1.20 solid renders.
+/// Winc eye-care design tokens («Winc 夜航» dark / «Winc 晴昼» light), sourced from `DEEIX-AI/Winc`.
 #[derive(Clone, Copy)]
 struct Palette {
     bg: Color,
     surface: Color,
+    settings_card: Color,
     row_hover: Color,
     row_selected: Color,
     pill_hover: Color,
     chip_active: Color,
+    chip_active_border: Color,
     clip_badge_bg: Color,
     clip_badge_sel_bg: Color,
     clip_badge_fg: Color,
@@ -100,74 +104,85 @@ struct Palette {
     syn_kw: Color,
     syn_type: Color,
     syn_str: Color,
+    syn_num: Color,
     syn_comment: Color,
     badge_tones: [(Color, Color); 6],
 }
 
 impl Palette {
+    /// «Winc 夜航» — cool slate-blue dark ground (#1B1E24) with tinted-blue selection (#263857)
+    /// and OKLCH-balanced syntax colors.
     const DARK: Palette = Palette {
-        bg: Color::hex(0x0c0c0d),
-        surface: Color::hex(0x1b1b1d),
-        row_hover: Color::hex(0x161618),
-        row_selected: Color::hex(0x232425),
-        pill_hover: Color::hex(0x1f2022),
-        chip_active: Color::hex(0x454648),
-        clip_badge_bg: Color::hex(0x252628),
-        clip_badge_sel_bg: Color::hex(0x363739),
-        clip_badge_fg: Color::hex(0xd4d6db),
-        kbd_bg: Color::hex(0x232426),
-        border: Color::hex(0x232426),
-        divider: Color::hex(0x202123),
-        text: Color::hex(0xf2f2f4),
-        text_muted: Color::hex(0x94969c),
-        text_dim: Color::hex(0x6b6d73),
-        accent: Color::hex(0x3b82f6),
-        success: Color::hex(0x4ade80),
-        danger: Color::hex(0xf87171),
-        syn_kw: Color::hex(0xf47067),
-        syn_type: Color::hex(0x6cb6ff),
-        syn_str: Color::hex(0x96d0ff),
-        syn_comment: Color::hex(0x768390),
+        bg: Color::hex(0x1b1e24),
+        surface: Color::hex(0x15171c),
+        settings_card: Color::hex(0x23262c),
+        row_hover: Color::hex(0x26292f),
+        row_selected: Color::hex(0x263857),
+        pill_hover: Color::hex(0x26292f),
+        chip_active: Color::hex(0x23314a),
+        chip_active_border: Color::hex(0x335082),
+        clip_badge_bg: Color::hex(0x262a32),
+        clip_badge_sel_bg: Color::hex(0x314870),
+        clip_badge_fg: Color::hex(0xd4d8df),
+        kbd_bg: Color::hex(0x252931),
+        border: Color::hex(0x2e323a),
+        divider: Color::hex(0x2c3038),
+        text: Color::hex(0xd4d8df),
+        text_muted: Color::hex(0x959ca8),
+        text_dim: Color::hex(0x656c78),
+        accent: Color::hex(0x78aef2),
+        success: Color::hex(0x5fbfa0),
+        danger: Color::hex(0xf07f7f),
+        syn_kw: Color::hex(0xd7915c),
+        syn_type: Color::hex(0x6ddad6),
+        syn_str: Color::hex(0x75b18b),
+        syn_num: Color::hex(0xc28ec4),
+        syn_comment: Color::hex(0x7f8796),
         badge_tones: [
-            (Color::hex(0x1e3a5f), Color::hex(0x93c5fd)),
-            (Color::hex(0x163d34), Color::hex(0x6ee7b7)),
-            (Color::hex(0x332452), Color::hex(0xc4b5fd)),
-            (Color::hex(0x452b16), Color::hex(0xfcd34d)),
-            (Color::hex(0x471e2b), Color::hex(0xfda4af)),
-            (Color::hex(0x183945), Color::hex(0x67e8f9)),
+            (Color::hex(0x86c5ee), Color::hex(0x1a1b1f)),
+            (Color::hex(0x9ad3a2), Color::hex(0x1a1b1f)),
+            (Color::hex(0xc4a8f2), Color::hex(0x1a1b1f)),
+            (Color::hex(0xf5b07e), Color::hex(0x1a1b1f)),
+            (Color::hex(0xf2949f), Color::hex(0x1a1b1f)),
+            (Color::hex(0x7dd3cb), Color::hex(0x1a1b1f)),
         ],
     };
 
+    /// «Winc 晴昼» — cool mist-white light ground (#FBFBFC) with sky-blue selection (#DAE3F5)
+    /// and high-contrast ink syntax colors.
     const LIGHT: Palette = Palette {
-        bg: Color::hex(0xf4f4f5),
-        surface: Color::hex(0xebebec),
-        row_hover: Color::hex(0xededee),
-        row_selected: Color::hex(0xe5e5e7),
-        pill_hover: Color::hex(0xe8e8ea),
-        chip_active: Color::hex(0xd9d9dc),
-        clip_badge_bg: Color::hex(0xe3e3e6),
-        clip_badge_sel_bg: Color::hex(0xd5d5d8),
-        clip_badge_fg: Color::hex(0x4a4b4f),
-        kbd_bg: Color::hex(0xe9e9eb),
-        border: Color::hex(0xe0e0e2),
-        divider: Color::hex(0xe8e8ea),
-        text: Color::hex(0x141416),
-        text_muted: Color::hex(0x64656a),
-        text_dim: Color::hex(0x8e9096),
-        accent: Color::hex(0x2563eb),
-        success: Color::hex(0x15803d),
-        danger: Color::hex(0xdc2626),
-        syn_kw: Color::hex(0xcf222e),
-        syn_type: Color::hex(0x0550ae),
-        syn_str: Color::hex(0x0a3069),
-        syn_comment: Color::hex(0x6e7781),
+        bg: Color::hex(0xfbfbfc),
+        surface: Color::hex(0xf3f4f6),
+        settings_card: Color::hex(0xf3f4f6),
+        row_hover: Color::hex(0xf0f1f4),
+        row_selected: Color::hex(0xdae3f5),
+        pill_hover: Color::hex(0xedeef2),
+        chip_active: Color::hex(0xe5edfa),
+        chip_active_border: Color::hex(0xb8ccef),
+        clip_badge_bg: Color::hex(0xeceef2),
+        clip_badge_sel_bg: Color::hex(0xc7d7f0),
+        clip_badge_fg: Color::hex(0x5c6370),
+        kbd_bg: Color::hex(0xeeeff3),
+        border: Color::hex(0xe2e4e8),
+        divider: Color::hex(0xe5e6ea),
+        text: Color::hex(0x24272e),
+        text_muted: Color::hex(0x5c6370),
+        text_dim: Color::hex(0x9aa0ab),
+        accent: Color::hex(0x2b66d2),
+        success: Color::hex(0x16805f),
+        danger: Color::hex(0xc2373a),
+        syn_kw: Color::hex(0xa43e3a),
+        syn_type: Color::hex(0x156686),
+        syn_str: Color::hex(0x1d691a),
+        syn_num: Color::hex(0x58309d),
+        syn_comment: Color::hex(0x6b717d),
         badge_tones: [
-            (Color::hex(0xdbeafe), Color::hex(0x1d4ed8)),
-            (Color::hex(0xd1fae5), Color::hex(0x047857)),
-            (Color::hex(0xede9fe), Color::hex(0x6d28d9)),
-            (Color::hex(0xfef3c7), Color::hex(0xb45309)),
-            (Color::hex(0xffe4e6), Color::hex(0xbe123c)),
-            (Color::hex(0xcffafe), Color::hex(0x0e7490)),
+            (Color::hex(0x2e86c7), Color::hex(0xffffff)),
+            (Color::hex(0x3e9c58), Color::hex(0xffffff)),
+            (Color::hex(0x8454d4), Color::hex(0xffffff)),
+            (Color::hex(0xde7333), Color::hex(0xffffff)),
+            (Color::hex(0xd9475d), Color::hex(0xffffff)),
+            (Color::hex(0x1f948c), Color::hex(0xffffff)),
         ],
     };
 
@@ -223,6 +238,7 @@ struct Launcher {
     hover_armed: bool,
     hover_anchor: Option<(f32, f32)>,
     was_focused: bool,
+    suppress_paste_once: bool,
 }
 
 impl Launcher {
@@ -234,7 +250,7 @@ impl Launcher {
         let mut registered_hotkey = None;
         let hotkey_status = match &shortcuts {
             None => HotkeyStatus::Unavailable,
-            Some(gs) => match Shortcut::parse(&config.hotkey) {
+            Some(gs) => match parse_global_hotkey(&config.hotkey) {
                 Some(sc) => match gs.register(sc, "Toggle Flint") {
                     Ok(()) => {
                         registered_hotkey = Some(sc);
@@ -296,6 +312,7 @@ impl Launcher {
             hover_armed: true,
             hover_anchor: None,
             was_focused: false,
+            suppress_paste_once: false,
         };
         launcher.refresh_running_windows();
         launcher.refilter();
@@ -472,8 +489,8 @@ impl Launcher {
 
     fn apply_hotkey(&mut self, raw: &str) {
         let normalized = raw.trim().to_lowercase();
-        let Some(new_sc) = Shortcut::parse(&normalized) else {
-            self.hotkey_error = Some("格式无效，如 alt-space".into());
+        let Some(new_sc) = parse_global_hotkey(&normalized) else {
+            self.hotkey_error = Some("需包含修饰键（如 alt-space）或 F1–F12".into());
             return;
         };
 
@@ -728,19 +745,15 @@ impl Launcher {
             }
         }
 
-        if submit {
-            self.launch_at(self.selected, shift_held, ui);
-            return;
-        }
-
         let mut clicked_idx: Option<usize> = None;
-        let mut trigger_launch_selected = false;
+        let mut trigger_launch_selected = submit;
         let mut go_settings = false;
         let mut trigger_update = false;
         let mut trigger_restart = false;
 
         // 1. Seamless Switchblade top search bar (54px, 16px CJK-balanced type locked on SPINE_X)
         let search_theme = search_input_theme(ui);
+        let suppress_paste = std::mem::take(&mut self.suppress_paste_once);
         ui.container(
             Style::row()
                 .w_fill()
@@ -751,6 +764,7 @@ impl Launcher {
         )
         .drag_window()
         .children(|ui| {
+            let prev_query = suppress_paste.then(|| self.query.clone());
             let input = ui.with_theme(search_theme, |ui| {
                 ui.text_input(&mut self.query)
                     .placeholder("搜索应用")
@@ -761,10 +775,13 @@ impl Launcher {
                     .response()
             });
 
+            if let Some(prev) = prev_query {
+                self.query = prev;
+            }
             if std::mem::take(&mut self.need_focus) {
                 ui.focus(&input);
             }
-            let mut query_changed = input.changed();
+            let mut query_changed = !suppress_paste && input.changed();
             if let Some(cmd) = edit_cmd {
                 query_changed |= apply_input_edit_cmd(ui, &input, &mut self.query, cmd);
             }
@@ -778,6 +795,11 @@ impl Launcher {
                     .text_color(p.text_dim);
             }
         });
+
+        if trigger_launch_selected {
+            self.launch_at(self.selected, shift_held, ui);
+            return;
+        }
 
         // 2. Results list (quiet section label on empty query + zero-border concentric pill)
         if self.results.is_empty() {
@@ -833,7 +855,7 @@ impl Launcher {
                                 .h(ROW_PILL_H)
                                 .px(PAD_INNER)
                                 .gap(10)
-                                .rounded(12)
+                                .rounded(6)
                                 .items_center()
                                 .justify_between()
                                 .bg(if is_selected { p.row_selected } else { p.bg });
@@ -909,7 +931,7 @@ impl Launcher {
                                                                         .w(2.5)
                                                                         .h(2.5)
                                                                         .rounded(1.5)
-                                                                        .bg(p.text_dim),
+                                                                        .bg(p.text_muted),
                                                                 )
                                                                 .children(|_| {});
                                                             });
@@ -930,7 +952,7 @@ impl Launcher {
                                                         if show_subtitle {
                                                             ui.text(&app.subtitle)
                                                                 .text_size(TYPE_META)
-                                                                .text_color(p.text_dim)
+                                                                .text_color(p.text_muted)
                                                                 .truncate();
                                                         }
                                                     });
@@ -1110,21 +1132,17 @@ impl Launcher {
             }
         }
 
-        if submit {
-            self.copy_selected_clip(ui);
-            return;
-        }
-
         let mut go_back = false;
         let mut selected_filter: Option<ClipFilter> = None;
         let mut clicked_row: Option<usize> = None;
         let mut double_clicked_row: Option<usize> = None;
         let mut trigger_pin = pin_shortcut;
         let mut trigger_delete = delete_shortcut;
-        let mut trigger_copy = false;
+        let mut trigger_copy = submit;
 
         // 1. Header (54px, ChevronLeft ink locked to SPINE_X + 16px search field)
         let search_theme = search_input_theme(ui);
+        let suppress_paste = std::mem::take(&mut self.suppress_paste_once);
         ui.container(
             Style::row()
                 .w_fill()
@@ -1158,6 +1176,7 @@ impl Launcher {
                 go_back = true;
             }
 
+            let prev_query = suppress_paste.then(|| self.clip_query.clone());
             let input = ui.with_theme(search_theme, |ui| {
                 ui.text_input(&mut self.clip_query)
                     .placeholder("搜索剪贴板")
@@ -1168,10 +1187,13 @@ impl Launcher {
                     .response()
             });
 
+            if let Some(prev) = prev_query {
+                self.clip_query = prev;
+            }
             if std::mem::take(&mut self.clip_need_focus) {
                 ui.focus(&input);
             }
-            let mut changed = input.changed();
+            let mut changed = !suppress_paste && input.changed();
             if let Some(cmd) = edit_cmd {
                 changed |= apply_input_edit_cmd(ui, &input, &mut self.clip_query, cmd);
             }
@@ -1181,6 +1203,11 @@ impl Launcher {
                 self.refilter_clips();
             }
         });
+
+        if trigger_copy {
+            self.copy_selected_clip(ui);
+            return;
+        }
 
         // 2. Borderless filter chips bar + item count (Switchblade `view_clipboard.blood`, locked to SPINE_X)
         ui.container(
@@ -1200,11 +1227,11 @@ impl Launcher {
                         let mut style = Style::row()
                             .h(24)
                             .px(10)
-                            .rounded(12)
+                            .rounded(6)
                             .items_center()
                             .justify_center();
                         if active {
-                            style = style.bg(p.chip_active);
+                            style = style.bg(p.chip_active).border(1, p.chip_active_border);
                         }
                         let (_, resp) = ui
                             .container(style)
@@ -1275,7 +1302,7 @@ impl Launcher {
                                     .h(CLIP_ROW_PILL_H)
                                     .px(PAD_INNER)
                                     .gap(9)
-                                    .rounded(11)
+                                    .rounded(6)
                                     .items_center()
                                     .justify_between()
                                     .bg(if is_selected { p.row_selected } else { p.bg });
@@ -1335,7 +1362,7 @@ impl Launcher {
                                                 if item.pinned {
                                                     ui.icon(IconName::Pin)
                                                         .size(11)
-                                                        .text_color(p.text_dim);
+                                                        .text_color(p.text_muted);
                                                 }
                                             })
                                     });
@@ -1407,14 +1434,15 @@ impl Launcher {
             )
             .children(|ui| {
                 if let Some(item) = &selected_item {
-                    // Preview card (Switchblade `view_clipboard.blood`: fixed 216px borderless tonal surface)
+                    // Preview card (Winc recessed surface with 8px card radius and 1px border)
                     ui.container(
                         Style::column()
                             .w_fill()
                             .h(CLIP_PREVIEW_H)
                             .p(16)
-                            .rounded(10)
-                            .bg(p.surface),
+                            .rounded(8)
+                            .bg(p.surface)
+                            .border(1, p.border),
                     )
                     .children(|ui| {
                         if item.kind == ClipKind::Image {
@@ -1628,216 +1656,272 @@ impl Launcher {
                     }
 
                     ui.text("设置")
-                        .text_size(15.5)
-                        .font_medium()
+                        .text_size(TYPE_TITLE)
+                        .font_semibold()
                         .text_color(p.text);
                 });
-
-            ui.text(format!("v{CURRENT_VERSION}"))
-                .text_size(TYPE_META)
-                .text_color(p.text_dim);
         });
 
-        // 2. Frameless Switchblade-style settings list (same 12/7/19 spine & circular icon badges)
+        // 2. Single-page Settings with Winc grouped cards (`r = 8`) & native CPUI controls
         ui.scroll()
             .scrollbar(Scrollbar::Never)
-            .style(Style::column().w_fill().h_fill().px(INSET_OUTER).gap(18))
+            .style(
+                Style::column()
+                    .w_fill()
+                    .h_fill()
+                    .px(SPINE_X)
+                    .pt(2)
+                    .pb(8)
+                    .gap(16),
+            )
             .children(|ui| {
                 // Section 1: 通用
-                ui.container(Style::column().w_fill().gap(2))
+                ui.container(Style::column().w_fill().gap(6))
                     .children(|ui| {
-                        ui.container(Style::row().h(22).px(PAD_INNER).items_center())
-                            .children(|ui| {
-                                ui.text("通用")
-                                    .text_size(TYPE_MICRO)
-                                    .font_medium()
-                                    .text_color(p.text_dim);
+                        ui.container(Style::row().px(2)).children(|ui| {
+                            ui.text("通用")
+                                .text_size(TYPE_META)
+                                .font_semibold()
+                                .text_color(p.text_muted);
+                        });
+
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .px(14)
+                                .rounded(8)
+                                .bg(p.settings_card)
+                                .border(1, p.border),
+                        )
+                        .children(|ui| {
+                            // Row 1: Global Hotkey
+                            card_row(ui, "全局快捷键", |ui| {
+                                if let Some(err) = &self.hotkey_error {
+                                    ui.text(err).text_size(TYPE_MICRO).text_color(p.danger);
+                                } else {
+                                    let dot_color = match self.hotkey_status {
+                                        HotkeyStatus::Active => p.success,
+                                        HotkeyStatus::Taken => p.danger,
+                                        HotkeyStatus::Unavailable => p.text_dim,
+                                    };
+                                    ui.container(Style::row().w(5).h(5).rounded(2.5).bg(dot_color))
+                                        .children(|_| {});
+                                }
+                                let resp = ui
+                                    .text_input(&mut self.hotkey_draft)
+                                    .placeholder("alt-space")
+                                    .small()
+                                    .w(148)
+                                    .response();
+                                if resp.focused()
+                                    && let Some(cmd) = edit_cmd
+                                {
+                                    apply_input_edit_cmd(ui, &resp, &mut self.hotkey_draft, cmd);
+                                }
+                                if resp.submitted() {
+                                    apply_draft = true;
+                                }
+                                let valid = parse_global_hotkey(self.hotkey_draft.trim()).is_some();
+                                let unchanged = self
+                                    .hotkey_draft
+                                    .trim()
+                                    .eq_ignore_ascii_case(&self.config.hotkey);
+                                if ui
+                                    .button("应用")
+                                    .outline()
+                                    .small()
+                                    .disabled(!valid || unchanged)
+                                    .clicked()
+                                {
+                                    apply_draft = true;
+                                }
                             });
 
-                        // Row 1: Global Hotkey
-                        settings_row(ui, p, IconName::Keyboard, "全局快捷键", |ui| {
-                            if let Some(err) = &self.hotkey_error {
-                                ui.text(err).text_size(TYPE_META).text_color(p.danger);
-                            } else {
-                                let dot_color = match self.hotkey_status {
-                                    HotkeyStatus::Active => p.success,
-                                    HotkeyStatus::Taken => p.danger,
-                                    HotkeyStatus::Unavailable => p.text_dim,
-                                };
-                                ui.container(Style::row().w(5).h(5).rounded(2.5).bg(dot_color))
-                                    .children(|_| {});
-                            }
-                            let resp = ui
-                                .text_input(&mut self.hotkey_draft)
-                                .placeholder("alt-space")
-                                .small()
-                                .w(148)
-                                .response();
-                            if resp.focused()
-                                && let Some(cmd) = edit_cmd
-                            {
-                                apply_input_edit_cmd(ui, &resp, &mut self.hotkey_draft, cmd);
-                            }
-                            if resp.submitted() {
-                                apply_draft = true;
-                            }
-                            let valid = Shortcut::parse(self.hotkey_draft.trim()).is_some();
-                            let unchanged = self
-                                .hotkey_draft
-                                .trim()
-                                .eq_ignore_ascii_case(&self.config.hotkey);
-                            if ui
-                                .button("应用")
-                                .small()
-                                .disabled(!valid || unchanged)
-                                .clicked()
-                            {
-                                apply_draft = true;
-                            }
-                        });
+                            inset_divider(ui, p);
 
-                        // Row 2: Appearance
-                        settings_row(ui, p, IconName::Palette, "外观", |ui| {
-                            let mut mode = self.config.theme;
-                            if ui.segmented(&mut mode).small().children(|s| {
-                                s.item(ThemeMode::System, "跟随系统");
-                                s.item(ThemeMode::Light, "浅色");
-                                s.item(ThemeMode::Dark, "深色");
-                            }) {
-                                self.config.theme = mode;
-                                self.config.save();
-                                ui.set_appearance(mode.into());
-                            }
-                        });
+                            // Row 2: Appearance (native CPUI segmented control)
+                            card_row(ui, "外观模式", |ui| {
+                                let mut mode = self.config.theme;
+                                if ui
+                                    .segmented(&mut mode)
+                                    .small()
+                                    .aria_label("外观模式")
+                                    .children(|g| {
+                                        g.item(ThemeMode::System, "跟随系统");
+                                        g.item(ThemeMode::Light, "浅色");
+                                        g.item(ThemeMode::Dark, "深色");
+                                    })
+                                {
+                                    self.config.theme = mode;
+                                    self.config.save();
+                                    ui.set_appearance(mode.into());
+                                }
+                            });
 
-                        // Row 3: Launch at login
-                        // Constrain to switch track width (36px) so cpui's empty-label gap (8px)
-                        // does not indent the switch from the right spine.
-                        settings_row(ui, p, IconName::Rocket, "开机自启", |ui| {
-                            ui.container(Style::row().w(36).items_center())
-                                .children(|ui| {
-                                    if ui.switch(&mut self.autostart, "").response().changed() {
-                                        install::set_autostart(self.autostart);
-                                    }
-                                });
+                            inset_divider(ui, p);
+
+                            // Row 3: Launch at login
+                            card_row(ui, "开机自启", |ui| {
+                                ui.container(Style::row().w(36).items_center())
+                                    .children(|ui| {
+                                        if ui.switch(&mut self.autostart, "").response().changed() {
+                                            install::set_autostart(self.autostart);
+                                        }
+                                    });
+                            });
                         });
                     });
 
-                // Section 2: 更新与网络
-                ui.container(Style::column().w_fill().gap(2))
+                // Section 2: 软件更新与网络
+                ui.container(Style::column().w_fill().gap(6))
                     .children(|ui| {
-                        ui.container(Style::row().h(22).px(PAD_INNER).items_center())
+                        ui.container(Style::row().px(2)).children(|ui| {
+                            ui.text("软件更新与网络")
+                                .text_size(TYPE_META)
+                                .font_semibold()
+                                .text_color(p.text_muted);
+                        });
+
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .px(14)
+                                .rounded(8)
+                                .bg(p.settings_card)
+                                .border(1, p.border),
+                        )
+                        .children(|ui| {
+                            // Row 1: Two-line version + status + native CPUI action button
+                            ui.container(
+                                Style::row().w_fill().h(52).items_center().justify_between(),
+                            )
                             .children(|ui| {
-                                ui.text("更新与网络")
-                                    .text_size(TYPE_MICRO)
-                                    .font_medium()
-                                    .text_color(p.text_dim);
+                                ui.container(Style::column().gap(2)).children(|ui| {
+                                    ui.text(format!("Flint v{CURRENT_VERSION}"))
+                                        .text_size(TYPE_ROW)
+                                        .font_semibold()
+                                        .text_color(p.text);
+                                    let (status_sub, status_col) = match &self.updater.state {
+                                        UpdateState::Idle => (
+                                            "从 GitHub Releases 检查更新".to_string(),
+                                            p.text_muted,
+                                        ),
+                                        UpdateState::Checking => {
+                                            ("正在连接 GitHub…".to_string(), p.text_muted)
+                                        }
+                                        UpdateState::UpToDate => {
+                                            ("当前已是最新版本".to_string(), p.text_muted)
+                                        }
+                                        UpdateState::Available(info) => (
+                                            format!("发现新版本 v{}，可立即下载升级", info.version),
+                                            p.accent,
+                                        ),
+                                        UpdateState::Downloading(ver) => (
+                                            format!("正在下载 v{ver} 并校验 SHA-256…"),
+                                            p.text_muted,
+                                        ),
+                                        UpdateState::ReadyToRestart(ver) => {
+                                            (format!("v{ver} 已就绪，点击重启应用生效"), p.success)
+                                        }
+                                        UpdateState::Error(err) => (err.clone(), p.danger),
+                                    };
+                                    ui.text(status_sub)
+                                        .text_size(TYPE_MICRO)
+                                        .text_color(status_col);
+                                });
+
+                                match &self.updater.state {
+                                    UpdateState::Available(_) => {
+                                        if ui.button("立即更新").primary().small().clicked() {
+                                            download_now = true;
+                                        }
+                                    }
+                                    UpdateState::ReadyToRestart(_) => {
+                                        if ui.button("重启生效").primary().small().clicked() {
+                                            restart_now = true;
+                                        }
+                                    }
+                                    UpdateState::Checking => {
+                                        ui.button("检查中…").outline().small().disabled(true);
+                                    }
+                                    UpdateState::Downloading(_) => {
+                                        ui.button("下载中…").outline().small().disabled(true);
+                                    }
+                                    _ => {
+                                        if ui.button("检查更新").outline().small().clicked() {
+                                            check_now = true;
+                                        }
+                                    }
+                                }
                             });
 
-                        // Row 1: Update Mode
-                        settings_row(ui, p, IconName::Refresh, "更新方式", |ui| {
-                            if self.updater.kind == InstallKind::UserWritable {
-                                let mut mode = self.config.update_mode;
-                                if ui.segmented(&mut mode).small().children(|s| {
-                                    s.item(UpdateMode::Manual, "手动确认");
-                                    s.item(UpdateMode::Auto, "自动更新");
-                                }) {
-                                    self.config.update_mode = mode;
-                                    self.config.save();
-                                    if mode == UpdateMode::Auto
-                                        && let UpdateState::Available(info) =
-                                            self.updater.state.clone()
-                                    {
-                                        self.updater.start_download(
-                                            info,
-                                            self.config.proxy.clone(),
-                                            ui.waker(),
-                                        );
-                                    }
-                                }
-                            } else {
-                                ui.badge("RPM · 授权更新");
-                            }
-                        });
+                            inset_divider(ui, p);
 
-                        // Row 2: Version & Check
-                        settings_row(ui, p, IconName::Download, "检查更新", |ui| {
-                            match &self.updater.state {
-                                UpdateState::Idle => {}
-                                UpdateState::Checking => {
-                                    ui.spinner().size(12);
-                                    ui.text("检查中…")
+                            // Row 2: Auto-update switch
+                            card_row(ui, "自动静默更新", |ui| {
+                                if self.updater.kind == InstallKind::UserWritable {
+                                    let mut auto_on = self.config.update_mode == UpdateMode::Auto;
+                                    ui.container(Style::row().w(36).items_center()).children(
+                                        |ui| {
+                                            if ui.switch(&mut auto_on, "").response().changed() {
+                                                let mode = if auto_on {
+                                                    UpdateMode::Auto
+                                                } else {
+                                                    UpdateMode::Manual
+                                                };
+                                                self.config.update_mode = mode;
+                                                self.config.save();
+                                                if mode == UpdateMode::Auto
+                                                    && let UpdateState::Available(info) =
+                                                        self.updater.state.clone()
+                                                {
+                                                    self.updater.start_download(
+                                                        info,
+                                                        self.config.proxy.clone(),
+                                                        ui.waker(),
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    );
+                                } else {
+                                    ui.text("RPM 包管理器托管")
                                         .text_size(TYPE_META)
-                                        .text_color(p.text_muted);
+                                        .text_color(p.text_dim);
                                 }
-                                UpdateState::UpToDate => {
-                                    ui.text("已是最新")
-                                        .text_size(TYPE_META)
-                                        .text_color(p.text_muted);
-                                }
-                                UpdateState::Available(info) => {
-                                    ui.text(format!("发现 v{}", info.version))
-                                        .text_size(TYPE_META)
-                                        .text_color(p.accent);
-                                }
-                                UpdateState::Downloading(ver) => {
-                                    ui.spinner().size(12);
-                                    ui.text(format!("下载 v{ver}…"))
-                                        .text_size(TYPE_META)
-                                        .text_color(p.text_muted);
-                                }
-                                UpdateState::ReadyToRestart(ver) => {
-                                    ui.text(format!("v{ver} 已就绪"))
-                                        .text_size(TYPE_META)
-                                        .text_color(p.success);
-                                }
-                                UpdateState::Error(err) => {
-                                    ui.text(err).text_size(TYPE_META).text_color(p.danger);
-                                }
-                            }
-                            match &self.updater.state {
-                                UpdateState::Available(_) => {
-                                    if ui.button("立即更新").small().primary().clicked() {
-                                        download_now = true;
-                                    }
-                                }
-                                UpdateState::ReadyToRestart(_) => {
-                                    if ui.button("重启生效").small().primary().clicked() {
-                                        restart_now = true;
-                                    }
-                                }
-                                UpdateState::Checking | UpdateState::Downloading(_) => {
-                                    ui.button("检查").small().disabled(true);
-                                }
-                                _ => {
-                                    if ui.button("检查").small().clicked() {
-                                        check_now = true;
-                                    }
-                                }
-                            }
-                        });
+                            });
 
-                        // Row 3: Proxy
-                        settings_row(ui, p, IconName::Globe, "网络代理", |ui| {
-                            let placeholder = self.proxy_summary.as_deref().unwrap_or("跟随系统");
-                            let resp = ui
-                                .text_input(&mut self.proxy_draft)
-                                .placeholder(placeholder)
-                                .small()
-                                .w(240)
-                                .response();
-                            if resp.focused()
-                                && let Some(cmd) = edit_cmd
-                            {
-                                apply_input_edit_cmd(ui, &resp, &mut self.proxy_draft, cmd);
-                            }
-                            if resp.submitted() {
-                                apply_proxy = true;
-                            }
-                            let unchanged = self.proxy_draft.trim() == self.config.proxy;
-                            if ui.button("保存").small().disabled(unchanged).clicked() {
-                                apply_proxy = true;
-                            }
+                            inset_divider(ui, p);
+
+                            // Row 3: Proxy
+                            card_row(ui, "网络代理", |ui| {
+                                let placeholder =
+                                    self.proxy_summary.as_deref().unwrap_or("跟随系统");
+                                let resp = ui
+                                    .text_input(&mut self.proxy_draft)
+                                    .placeholder(placeholder)
+                                    .small()
+                                    .w(240)
+                                    .response();
+                                if resp.focused()
+                                    && let Some(cmd) = edit_cmd
+                                {
+                                    apply_input_edit_cmd(ui, &resp, &mut self.proxy_draft, cmd);
+                                }
+                                if resp.submitted() {
+                                    apply_proxy = true;
+                                }
+                                let unchanged = self.proxy_draft.trim() == self.config.proxy;
+                                if ui
+                                    .button("保存")
+                                    .outline()
+                                    .small()
+                                    .disabled(unchanged)
+                                    .clicked()
+                                {
+                                    apply_proxy = true;
+                                }
+                            });
                         });
                     });
             });
@@ -2054,7 +2138,14 @@ impl App for Launcher {
             self.reload_apps();
             self.request_icons(ui.waker());
         }
-        if ui.shortcut_pressed(Shortcut::new('v').ctrl().shift()) {
+        // Check `ui.input().shortcuts` directly because CPUI 0.4.3's `pastes()` matches Ctrl+V
+        // without excluding Shift, causing focused text inputs to claim Ctrl+Shift+V and paste.
+        if ui
+            .input()
+            .shortcuts
+            .contains(&Shortcut::new('v').ctrl().shift())
+        {
+            self.suppress_paste_once = true;
             match self.view {
                 View::Clipboard => self.back_to_search(),
                 _ => self.open_clipboard(),
@@ -2242,44 +2333,18 @@ fn search_input_theme(ui: &Ui<'_>) -> Theme {
     t
 }
 
-fn settings_row(
-    ui: &mut Ui<'_>,
-    p: &Palette,
-    icon: IconName,
-    label: &str,
-    control: impl FnOnce(&mut Ui<'_>),
-) {
-    ui.container(
-        Style::row()
-            .w_fill()
-            .h(40)
-            .px(PAD_INNER)
-            .rounded(12)
-            .items_center()
-            .justify_between(),
-    )
-    .hover(|s| s.bg(p.row_hover))
-    .children(|ui| {
-        ui.container(Style::row().gap(10).items_center())
-            .children(|ui| {
-                ui.container(
-                    Style::row()
-                        .w(CLIP_ICON_SIZE)
-                        .h(CLIP_ICON_SIZE)
-                        .rounded(CLIP_ICON_SIZE * 0.5)
-                        .items_center()
-                        .justify_center()
-                        .bg(p.clip_badge_bg),
-                )
-                .children(|ui| {
-                    ui.icon(icon).size(12).text_color(p.clip_badge_fg);
-                });
-                ui.text(label).text_size(TYPE_ROW).text_color(p.text);
-            });
+fn card_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
+    ui.container(Style::row().w_fill().h(40).items_center().justify_between())
+        .children(|ui| {
+            ui.text(label).text_size(TYPE_ROW);
+            ui.container(Style::row().gap(8).items_center())
+                .children(control);
+        });
+}
 
-        ui.container(Style::row().gap(8).items_center())
-            .children(control);
-    });
+fn inset_divider(ui: &mut Ui<'_>, p: &Palette) {
+    ui.container(Style::row().w_fill().h(1).bg(p.divider))
+        .children(|_| {});
 }
 
 fn render_highlighted_code(ui: &mut Ui<'_>, p: &Palette, code: &str) {
@@ -2342,7 +2407,7 @@ fn render_highlighted_code(ui: &mut Ui<'_>, p: &Palette, code: &str) {
                 {
                     i += 1;
                 }
-                t.text(&code[start..i]).mono().text_color(p.syn_type);
+                t.text(&code[start..i]).mono().text_color(p.syn_num);
                 continue;
             }
             // Run of non-token punctuation / whitespace
@@ -2458,15 +2523,16 @@ fn clip_meta_row(ui: &mut Ui<'_>, p: &Palette, label: &str, value: &str) {
         });
 }
 
-/// Borderless keycap chip modeled after Switchblade (`design.blood`: 20px, 5.5r, UI sans 11px).
+/// Keycap chip matching CPUI `ui.kbd` geometry (`r = 4`, crisp 1px rim, UI sans 11px).
 fn keycap(ui: &mut Ui<'_>, p: &Palette, key: &str) {
     let single_glyph = key.chars().count() == 1;
     let mut box_style = Style::row()
         .h(20)
-        .rounded(5.5)
+        .rounded(4)
         .items_center()
         .justify_center()
-        .bg(p.kbd_bg);
+        .bg(p.kbd_bg)
+        .border(1, p.border);
     if single_glyph {
         box_style = box_style.w(20);
     } else {
@@ -2527,6 +2593,32 @@ fn footer_action(
     resp.clicked()
 }
 
+fn parse_global_hotkey(raw: &str) -> Option<Shortcut> {
+    let sc = Shortcut::parse(raw.trim())?;
+    let is_fn_key = matches!(
+        sc.key,
+        KeyCode::Named(
+            Key::F1
+                | Key::F2
+                | Key::F3
+                | Key::F4
+                | Key::F5
+                | Key::F6
+                | Key::F7
+                | Key::F8
+                | Key::F9
+                | Key::F10
+                | Key::F11
+                | Key::F12
+        )
+    );
+    if is_fn_key || sc.mods.ctrl || sc.mods.alt || sc.mods.cmd {
+        Some(sc)
+    } else {
+        None
+    }
+}
+
 fn app_initial(name: &str) -> String {
     name.chars()
         .find(|c| !c.is_whitespace())
@@ -2536,25 +2628,31 @@ fn app_initial(name: &str) -> String {
 
 fn flint_themes() -> (Theme, Theme) {
     let mut light = Theme::light()
-        .with_accent(Palette::LIGHT.accent)
+        .with_accent(Color::hex(0x2b66d2))
         .with_font_size(14.0);
     light.background = Palette::LIGHT.bg;
+    light.foreground = Palette::LIGHT.text;
     light.surface = Color::hex(0xffffff);
-    light.muted = Color::hex(0xe8e8ea);
-    light.muted_foreground = Palette::LIGHT.text_dim;
-    light.secondary = Color::hex(0xe6e6e8);
-    light.border = Color::hex(0xdadadc);
+    light.muted = Color::hex(0xe6e8ee);
+    light.muted_foreground = Palette::LIGHT.text_muted;
+    light.secondary = Color::hex(0xeeeff3);
+    light.secondary_foreground = Palette::LIGHT.text;
+    light.border = Color::hex(0xd9dce2);
+    light.border_strong = Color::hex(0xcbd0d9);
     light.accent_foreground = Color::hex(0xffffff);
 
     let mut dark = Theme::dark()
-        .with_accent(Color::hex(0x3b82f6))
+        .with_accent(Color::hex(0x3d6fc4))
         .with_font_size(14.0);
     dark.background = Palette::DARK.bg;
-    dark.surface = Color::hex(0x1b1b1d);
-    dark.muted = Color::hex(0x18181b);
-    dark.muted_foreground = Palette::DARK.text_dim;
-    dark.secondary = Color::hex(0x232426);
-    dark.border = Color::hex(0x2e2f33);
+    dark.foreground = Palette::DARK.text;
+    dark.surface = Color::hex(0x2b303a);
+    dark.muted = Color::hex(0x15171c);
+    dark.muted_foreground = Palette::DARK.text_muted;
+    dark.secondary = Color::hex(0x2a2e37);
+    dark.secondary_foreground = Palette::DARK.text;
+    dark.border = Color::hex(0x343943);
+    dark.border_strong = Color::hex(0x434956);
     dark.accent_foreground = Color::hex(0xffffff);
 
     (light, dark)
@@ -2796,6 +2894,7 @@ mod tests {
             hover_armed: true,
             hover_anchor: None,
             was_focused: false,
+            suppress_paste_once: false,
         };
 
         let mut target = Offscreen::new(PANEL_W, PANEL_H, 1.0).expect("offscreen");
@@ -2872,6 +2971,7 @@ mod tests {
             hover_armed: true,
             hover_anchor: None,
             was_focused: false,
+            suppress_paste_once: false,
         };
 
         let mut target = Offscreen::new(PANEL_W, PANEL_H, 1.0).expect("offscreen");
@@ -2901,6 +3001,24 @@ mod tests {
         ctx.input.push_shortcut(Shortcut::new('u').ctrl());
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.query, "");
+
+        // Ctrl+Shift+V switches to clipboard even while search input is focused and suppresses leaked paste.
+        ctx.input = Input::default();
+        ctx.input.push_shortcut(Shortcut::new('v').ctrl().shift());
+        ctx.input.text.push_str("pasted-clipboard-text");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.view, View::Clipboard);
+        assert_eq!(app.clip_query, "");
+    }
+
+    #[test]
+    fn global_hotkey_requires_modifier_except_fn_keys() {
+        assert!(parse_global_hotkey("alt-space").is_some());
+        assert!(parse_global_hotkey("ctrl-shift-k").is_some());
+        assert!(parse_global_hotkey("f12").is_some());
+        assert!(parse_global_hotkey("a").is_none());
+        assert!(parse_global_hotkey("space").is_none());
+        assert!(parse_global_hotkey("shift-a").is_none());
     }
 
     #[test]
@@ -3188,6 +3306,7 @@ mod tests {
                 hover_armed: false,
                 hover_anchor: None,
                 was_focused: false,
+                suppress_paste_once: false,
             };
             app.refilter_clips();
             app

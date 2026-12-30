@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use pinyin::ToPinyin;
 
@@ -73,12 +73,24 @@ impl AppEntry {
         if let Some(dir) = &self.working_dir {
             cmd.current_dir(dir);
         }
-        let _ = cmd
+        if let Ok(child) = cmd
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            track_child(child);
+        }
+    }
+}
+
+fn track_child(child: Child) {
+    static CHILDREN: OnceLock<Mutex<Vec<Child>>> = OnceLock::new();
+    let lock = CHILDREN.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = lock.lock() {
+        list.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
+        list.push(child);
     }
 }
 
@@ -90,10 +102,16 @@ pub fn load_apps() -> Vec<AppEntry> {
         .ok()
         .and_then(|p| std::fs::canonicalize(p).ok());
 
+    let mut seen_ids = HashSet::new();
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
 
     for entry in entries {
+        // Respect Desktop Entry ID shadowing: a higher-priority entry (e.g. ~/.local) with
+        // Hidden=true or NoDisplay=true hides lower-priority /usr/share entries of the same ID.
+        if !seen_ids.insert(entry.id().to_string()) {
+            continue;
+        }
         if entry.no_display() || entry.hidden() {
             continue;
         }
@@ -336,7 +354,8 @@ fn launch_in_terminal(program: &str, args: &[String], working_dir: Option<&str>)
             .stderr(Stdio::null())
             .spawn();
 
-        if spawned.is_ok() {
+        if let Ok(child) = spawned {
+            track_child(child);
             return;
         }
     }
