@@ -1,0 +1,148 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use pinyin::ToPinyin;
+
+#[derive(Debug, Clone)]
+pub struct AppEntry {
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub exec: Vec<String>,
+    pub terminal: bool,
+    /// Precomputed haystack: display name + full pinyin + initials + command basename + subtitle
+    pub search_key: String,
+}
+
+impl AppEntry {
+    pub fn launch(&self) {
+        let Some((program, args)) = self.exec.split_first() else {
+            return;
+        };
+
+        if self.terminal {
+            launch_in_terminal(program, args);
+            return;
+        }
+
+        let _ = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+pub fn load_apps() -> Vec<AppEntry> {
+    let locales = vec!["zh_CN".to_string(), "zh".to_string(), "en".to_string()];
+    let entries = freedesktop_desktop_entry::desktop_entries(&locales);
+
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+
+    for entry in entries {
+        if entry.no_display() {
+            continue;
+        }
+
+        let Some(name) = entry.name(&locales).map(|s| s.trim().to_string()) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+
+        let Ok(exec) = entry.parse_exec() else {
+            continue;
+        };
+        let Some(bin) = exec.first() else {
+            continue;
+        };
+
+        let bin_name = Path::new(bin)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(bin)
+            .to_string();
+
+        let dedup_key = (name.to_lowercase(), bin_name.to_lowercase());
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+
+        let subtitle = entry
+            .comment(&locales)
+            .or_else(|| entry.generic_name(&locales))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != &name)
+            .unwrap_or_else(|| bin_name.clone());
+
+        let (name_py_full, name_py_init) = extract_pinyin(&name);
+        let (_, sub_py_init) = extract_pinyin(&subtitle);
+
+        let search_key = format!(
+            "{name} {name_py_full} {name_py_init} {bin_name} {subtitle} {sub_py_init}"
+        );
+
+        apps.push(AppEntry {
+            id: entry.id().to_string(),
+            name,
+            subtitle,
+            exec,
+            terminal: entry.terminal(),
+            search_key,
+        });
+    }
+
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
+}
+
+/// Returns `(full_pinyin, initials)` for any Chinese characters in `input`.
+fn extract_pinyin(input: &str) -> (String, String) {
+    let mut full = String::new();
+    let mut initials = String::new();
+
+    for py in input.to_pinyin().flatten() {
+        let plain = py.plain();
+        full.push_str(plain);
+        if let Some(first) = plain.chars().next() {
+            initials.push(first);
+        }
+    }
+
+    (full, initials)
+}
+
+fn launch_in_terminal(program: &str, args: &[String]) {
+    let candidates = [
+        std::env::var("TERMINAL").ok(),
+        Some("x-terminal-emulator".to_string()),
+        Some("gnome-terminal".to_string()),
+        Some("xfce4-terminal".to_string()),
+        Some("konsole".to_string()),
+        Some("xterm".to_string()),
+    ];
+
+    for term in candidates.into_iter().flatten() {
+        let flag = if term.contains("gnome-terminal") {
+            "--"
+        } else {
+            "-e"
+        };
+        let spawned = Command::new(&term)
+            .arg(flag)
+            .arg(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+
+        if spawned.is_ok() {
+            return;
+        }
+    }
+}
