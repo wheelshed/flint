@@ -4,11 +4,15 @@ mod history;
 mod install;
 mod proxy;
 mod updater;
+mod x11_windows;
 
 use cpui::{
-    App, AppControl, Color, CursorIcon, IconName, Key, Options, Shortcut, Style, Theme, Ui, Window,
+    App, AppControl, Bitmap, Color, CursorIcon, IconName, Key, Options, Shortcut, Style, Theme, Ui,
+    Window,
 };
-use cpui_desktop::{Acquired, Event, GlobalShortcuts, SingleInstance};
+use cpui_desktop::{
+    Acquired, Event, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
+};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
@@ -18,6 +22,7 @@ use history::History;
 use install::{APP_ID, InstallKind};
 use updater::{CURRENT_VERSION, UpdateState, Updater};
 
+const ICON_PNG: &[u8] = include_bytes!("../assets/flint-64.png");
 const HOTKEY_PRESETS: &[(&str, &str)] = &[
     ("alt-space", "Alt+Space"),
     ("ctrl-space", "Ctrl+Space"),
@@ -119,6 +124,8 @@ impl Palette {
 struct Launcher {
     instance: Option<SingleInstance>,
     shortcuts: Option<GlobalShortcuts>,
+    tray: Option<Tray>,
+    tray_tried: bool,
     registered_hotkey: Option<Shortcut>,
     hotkey_status: HotkeyStatus,
     config: AppConfig,
@@ -132,6 +139,7 @@ struct Launcher {
     pending_restart: Option<bool>,
     view: View,
     apps: Vec<AppEntry>,
+    open_windows: Vec<x11_windows::OpenWindow>,
     history: History,
     matcher: Matcher,
     query: String,
@@ -167,6 +175,7 @@ impl Launcher {
         let install_kind = install::detect_install_kind();
         let autostart = install::is_autostart_enabled();
         let apps = load_apps();
+        let open_windows = x11_windows::list_open_windows();
         let history = History::load();
         let hotkey_draft = config.hotkey.clone();
         let proxy_draft = config.proxy.clone();
@@ -175,6 +184,8 @@ impl Launcher {
         let mut launcher = Self {
             instance,
             shortcuts,
+            tray: None,
+            tray_tried: false,
             registered_hotkey,
             hotkey_status,
             config,
@@ -188,6 +199,7 @@ impl Launcher {
             pending_restart: None,
             view: View::Search,
             apps,
+            open_windows,
             history,
             matcher: Matcher::new(Config::DEFAULT),
             query: String::new(),
@@ -204,6 +216,7 @@ impl Launcher {
     fn prepare_show(&mut self) {
         self.view = View::Search;
         self.query.clear();
+        self.open_windows = x11_windows::list_open_windows();
         self.refilter();
         self.need_focus = true;
         self.need_scroll = true;
@@ -330,17 +343,23 @@ impl Launcher {
         self.need_scroll = true;
     }
 
-    fn launch_at(&mut self, result_idx: usize, ui: &mut Ui<'_>) {
+    fn launch_at(&mut self, result_idx: usize, force_new: bool, ui: &mut Ui<'_>) {
         if let Some(&app_idx) = self.results.get(result_idx) {
             let app = &self.apps[app_idx];
             self.history.record(&app.id);
-            app.launch();
+            let activated = !force_new
+                && x11_windows::find_matching_window(&self.open_windows, app)
+                    .is_some_and(x11_windows::activate_window);
+            if !activated {
+                app.launch();
+            }
             self.was_focused = false;
             ui.hide_window();
         }
     }
 
     fn perform_restart(&mut self, app: &mut AppControl<'_>, start_hidden: bool) {
+        drop(self.tray.take());
         drop(self.shortcuts.take());
         drop(self.instance.take());
         if updater::spawn_restarted(start_hidden).is_ok() {
@@ -355,6 +374,7 @@ impl Launcher {
         let move_up = ui.take_key(Key::Up)
             || ui.shortcut_pressed(Shortcut::new('k').ctrl())
             || ui.shortcut_pressed(Shortcut::new('p').ctrl());
+        let shift_held = ui.input().shift;
         let submit = ui.take_key(Key::Enter);
         let escape = ui.take_key(Key::Escape);
 
@@ -377,7 +397,7 @@ impl Launcher {
         }
 
         if submit {
-            self.launch_at(self.selected, ui);
+            self.launch_at(self.selected, shift_held, ui);
             return;
         }
 
@@ -450,6 +470,9 @@ impl Launcher {
                             .show(|ui, idx| {
                                 let app = &self.apps[self.results[idx]];
                                 let is_selected = idx == self.selected;
+                                let is_running =
+                                    x11_windows::find_matching_window(&self.open_windows, app)
+                                        .is_some();
                                 let (badge_bg, badge_fg) = p.badge_colors(&app.id);
 
                                 let mut row_style = Style::row()
@@ -507,10 +530,25 @@ impl Launcher {
                                                 // Title + subtitle
                                                 ui.container(Style::column().gap(1).w_fill())
                                                     .children(|ui| {
-                                                        ui.text(&app.name)
-                                                            .font_medium()
-                                                            .text_color(p.text)
-                                                            .truncate();
+                                                        ui.container(
+                                                            Style::row().gap(6).items_center(),
+                                                        )
+                                                        .children(|ui| {
+                                                            ui.text(&app.name)
+                                                                .font_medium()
+                                                                .text_color(p.text)
+                                                                .truncate();
+                                                            if is_running {
+                                                                ui.container(
+                                                                    Style::row()
+                                                                        .w(6)
+                                                                        .h(6)
+                                                                        .rounded(3)
+                                                                        .bg(p.success),
+                                                                )
+                                                                .children(|_| {});
+                                                            }
+                                                        });
                                                         ui.text(&app.subtitle)
                                                             .text_sm()
                                                             .text_color(p.text_muted)
@@ -580,12 +618,22 @@ impl Launcher {
                 }
             }
 
+            let selected_running = self
+                .results
+                .get(self.selected)
+                .and_then(|&i| self.apps.get(i))
+                .is_some_and(|app| {
+                    x11_windows::find_matching_window(&self.open_windows, app).is_some()
+                });
+
             ui.container(Style::row().gap(12).items_center())
                 .children(|ui| {
                     ui.container(Style::row().gap(5).items_center())
                         .children(|ui| {
                             ui.kbd("↵");
-                            ui.text("打开").text_sm().text_color(p.text_muted);
+                            ui.text(if selected_running { "切换" } else { "打开" })
+                                .text_sm()
+                                .text_color(p.text_muted);
                         });
                     ui.container(Style::row().gap(5).items_center())
                         .children(|ui| {
@@ -606,7 +654,7 @@ impl Launcher {
             self.pending_restart = Some(false);
             ui.waker().wake();
         } else if let Some(idx) = clicked_idx {
-            self.launch_at(idx, ui);
+            self.launch_at(idx, shift_held, ui);
         }
     }
 
@@ -1018,6 +1066,30 @@ impl App for Launcher {
     fn update(&mut self, app: &mut AppControl<'_>) {
         let waker = app.waker();
 
+        if !self.tray_tried {
+            self.tray_tried = true;
+            if let Some(icon) = app_icon() {
+                match Tray::new(APP_ID, &icon) {
+                    Ok(tray) => {
+                        tray.wake_with(waker.clone());
+                        tray.set_tooltip("Flint");
+                        tray.set_menu(
+                            &TrayMenu::new()
+                                .item(TrayItem::new("toggle", "打开 Flint"))
+                                .item(TrayItem::new("settings", "设置…"))
+                                .separator()
+                                .item(TrayItem::new("reload", "刷新应用"))
+                                .item(TrayItem::new("update", "检查更新"))
+                                .separator()
+                                .item(TrayItem::new("quit", "退出")),
+                        );
+                        self.tray = Some(tray);
+                    }
+                    Err(err) => eprintln!("[flint] Tray unavailable: {err}"),
+                }
+            }
+        }
+
         if !self.checked_on_boot {
             self.checked_on_boot = true;
             self.updater
@@ -1042,7 +1114,28 @@ impl App for Launcher {
         }
 
         let mut toggle = false;
+        let mut open_settings = false;
         let mut activation_token: Option<String> = None;
+
+        let tray_events: Vec<_> = self.tray.iter().flat_map(Tray::events).collect();
+        for event in tray_events {
+            match event {
+                TrayEvent::Clicked => toggle = true,
+                TrayEvent::Menu(id) if id == "toggle" => toggle = true,
+                TrayEvent::Menu(id) if id == "settings" => open_settings = true,
+                TrayEvent::Menu(id) if id == "reload" => self.reload_apps(),
+                TrayEvent::Menu(id) if id == "update" => {
+                    self.updater
+                        .start_check(self.config.proxy.clone(), waker.clone());
+                    open_settings = true;
+                }
+                TrayEvent::Menu(id) if id == "quit" => {
+                    app.quit();
+                    return;
+                }
+                _ => {}
+            }
+        }
 
         if let Some(instance) = &self.instance {
             instance.wake_with(waker.clone());
@@ -1063,7 +1156,11 @@ impl App for Launcher {
             }
         }
 
-        if toggle {
+        if open_settings {
+            self.open_settings();
+            self.was_focused = false;
+            app.focus_window(Window::MAIN);
+        } else if toggle {
             if app.is_window_visible(Window::MAIN) {
                 self.was_focused = false;
                 app.hide_window(Window::MAIN);
@@ -1142,9 +1239,13 @@ fn flint_themes() -> (Theme, Theme) {
     )
 }
 
+fn app_icon() -> Option<Bitmap> {
+    Bitmap::from_png(ICON_PNG).ok()
+}
+
 fn window_options(start_hidden: bool, theme_mode: ThemeMode) -> Options {
     let (light, dark) = flint_themes();
-    Options::new("Flint")
+    let mut opts = Options::new("Flint")
         .app_id(APP_ID)
         .size(640, 480)
         .centered()
@@ -1154,7 +1255,11 @@ fn window_options(start_hidden: bool, theme_mode: ThemeMode) -> Options {
         .resizable(false)
         .visible(!start_hidden)
         .appearance(theme_mode.into())
-        .themes(light, dark)
+        .themes(light, dark);
+    if let Some(icon) = app_icon() {
+        opts = opts.icon(icon);
+    }
+    opts
 }
 
 /// Workaround for `cpui 0.4.3`'s synchronous X11 XIM key forwarding bug under Fcitx,
@@ -1229,6 +1334,8 @@ mod tests {
                 id: "google-chrome".into(),
                 name: "Google Chrome".into(),
                 subtitle: "Web Browser".into(),
+                bin_name: "google-chrome".into(),
+                startup_wm_class: Some("Google-chrome".into()),
                 exec: vec!["google-chrome".into()],
                 terminal: false,
                 search_key: "Google Chrome google-chrome Web Browser".into(),
@@ -1237,6 +1344,8 @@ mod tests {
                 id: "wechat".into(),
                 name: "微信 WeChat".into(),
                 subtitle: "即时通讯".into(),
+                bin_name: "wechat".into(),
+                startup_wm_class: Some("wechat".into()),
                 exec: vec!["wechat".into()],
                 terminal: false,
                 search_key: "微信 WeChat weixin wx wechat".into(),
@@ -1246,6 +1355,8 @@ mod tests {
         let mut app = Launcher {
             instance: None,
             shortcuts: None,
+            tray: None,
+            tray_tried: true,
             registered_hotkey: None,
             hotkey_status: HotkeyStatus::Active,
             config: AppConfig::default(),
@@ -1259,6 +1370,7 @@ mod tests {
             pending_restart: None,
             view: View::Search,
             apps: demo_apps,
+            open_windows: Vec::new(),
             history: History::default(),
             matcher: Matcher::new(Config::DEFAULT),
             query: String::new(),

@@ -32,6 +32,8 @@ pub struct AppEntry {
     pub id: String,
     pub name: String,
     pub subtitle: String,
+    pub bin_name: String,
+    pub startup_wm_class: Option<String>,
     pub exec: Vec<String>,
     pub terminal: bool,
     /// Precomputed haystack: display name + full pinyin + initials + command basename + subtitle
@@ -110,10 +112,17 @@ pub fn load_apps() -> Vec<AppEntry> {
         let search_key =
             format!("{name} {name_py_full} {name_py_init} {bin_name} {subtitle} {sub_py_init}");
 
+        let startup_wm_class = entry
+            .startup_wm_class()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         apps.push(AppEntry {
             id: entry.id().to_string(),
             name,
             subtitle,
+            bin_name,
+            startup_wm_class,
             exec,
             terminal: entry.terminal(),
             search_key,
