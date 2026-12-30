@@ -413,12 +413,14 @@ impl Launcher {
             }
         }
         self.clipboard.mark_copied(item.id);
+        self.clipboard.release_cached_bitmaps();
         self.refilter_clips();
         self.was_focused = false;
         ui.hide_window();
     }
 
     fn open_settings(&mut self) {
+        self.clipboard.release_cached_bitmaps();
         self.view = View::Settings;
         self.hotkey_draft = self.config.hotkey.clone();
         self.hotkey_error = None;
@@ -428,6 +430,7 @@ impl Launcher {
     }
 
     fn back_to_search(&mut self) {
+        self.clipboard.release_cached_bitmaps();
         self.view = View::Search;
         self.need_focus = true;
     }
@@ -522,17 +525,64 @@ impl Launcher {
                 .map(|(idx, app)| (idx, self.history.frecency(&app.id)))
                 .collect()
         } else {
+            // Tiered field scoring (Switchblade `results_rank.blood`):
+            // Title / pinyin matches strictly outrank command matches, which outrank description hits.
+            const TIER_NAME: u32 = 20_000;
+            const TIER_CMD: u32 = 10_000;
+            const PREFIX_BONUS: u32 = 4_000;
+
+            let q_lower = q.to_lowercase();
             let pattern = Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart);
             let mut utf32_buf = Vec::new();
             self.apps
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, app)| {
+                    let mut best: Option<u32> = None;
+
                     utf32_buf.clear();
-                    let haystack = Utf32Str::new(&app.search_key, &mut utf32_buf);
-                    let fuzzy = pattern.score(haystack, &mut self.matcher)?;
+                    if let Some(s) = pattern.score(
+                        Utf32Str::new(&app.name_key, &mut utf32_buf),
+                        &mut self.matcher,
+                    ) {
+                        let prefix = if app.name.to_lowercase().starts_with(&q_lower)
+                            || app.name_key.to_lowercase().starts_with(&q_lower)
+                        {
+                            PREFIX_BONUS
+                        } else {
+                            0
+                        };
+                        best = Some(TIER_NAME.saturating_add(prefix).saturating_add(s));
+                    }
+
+                    if best.is_none() {
+                        utf32_buf.clear();
+                        if let Some(s) = pattern.score(
+                            Utf32Str::new(&app.cmd_key, &mut utf32_buf),
+                            &mut self.matcher,
+                        ) {
+                            let prefix = if app.bin_name.to_lowercase().starts_with(&q_lower) {
+                                PREFIX_BONUS / 2
+                            } else {
+                                0
+                            };
+                            best = Some(TIER_CMD.saturating_add(prefix).saturating_add(s));
+                        }
+                    }
+
+                    if best.is_none() {
+                        utf32_buf.clear();
+                        if let Some(s) = pattern.score(
+                            Utf32Str::new(&app.sub_key, &mut utf32_buf),
+                            &mut self.matcher,
+                        ) {
+                            best = Some(s);
+                        }
+                    }
+
+                    let field_score = best?;
                     let bonus = self.history.frecency(&app.id) / 4;
-                    Some((idx, fuzzy.saturating_add(bonus)))
+                    Some((idx, field_score.saturating_add(bonus)))
                 })
                 .collect()
         };
@@ -955,7 +1005,9 @@ impl Launcher {
         let pointer = ui.input().pointer;
         self.update_hover_arming(pointer);
 
-        let move_down = ui.take_key(Key::Down) || ui.shortcut_pressed(Shortcut::new('j').ctrl());
+        let move_down = ui.take_key(Key::Down)
+            || ui.shortcut_pressed(Shortcut::new('j').ctrl())
+            || ui.shortcut_pressed(Shortcut::new('n').ctrl());
         let move_up = ui.take_key(Key::Up) || ui.shortcut_pressed(Shortcut::new('k').ctrl());
         let page_down = ui.take_key(Key::PageDown);
         let page_up = ui.take_key(Key::PageUp);
@@ -1296,15 +1348,14 @@ impl Launcher {
             )
             .children(|ui| {
                 if let Some(item) = &selected_item {
-                    // Preview card (Switchblade borderless tonal surface)
+                    // Preview card (Switchblade `view_clipboard.blood`: borderless tonal surface)
                     ui.container(
                         Style::column()
                             .w_fill()
                             .h_fill()
                             .p(14)
                             .rounded(10)
-                            .bg(p.surface)
-                            .border(1, p.border),
+                            .bg(p.surface),
                     )
                     .children(|ui| {
                         if item.kind == ClipKind::Image {
@@ -1975,6 +2026,7 @@ impl App for Launcher {
             app.focus_window(Window::MAIN);
         } else if toggle {
             if app.is_window_visible(Window::MAIN) {
+                self.clipboard.release_cached_bitmaps();
                 self.was_focused = false;
                 app.hide_window(Window::MAIN);
             } else {
@@ -1996,6 +2048,7 @@ impl App for Launcher {
         let focused = ui.window_focused();
         // Auto-hide on focus loss in palette views (Search & Clipboard), never in Settings.
         if self.view != View::Settings && self.was_focused && !focused {
+            self.clipboard.release_cached_bitmaps();
             self.was_focused = false;
             ui.hide_window();
             if self.config.update_mode == UpdateMode::Auto
@@ -2186,9 +2239,11 @@ fn load_all_entries() -> Vec<AppEntry> {
         icon_name: None,
         startup_wm_class: None,
         exec: Vec::new(),
+        working_dir: None,
         terminal: false,
-        search_key: "剪贴板历史 剪贴板 jiantiebanlishi jiantieban jtb clipboard clip cb history"
-            .to_string(),
+        name_key: "剪贴板历史 剪贴板 jiantiebanlishi jiantieban jtb".to_string(),
+        cmd_key: "clipboard clip cb history".to_string(),
+        sub_key: "搜索并复用最近复制的文本与图片".to_string(),
     });
     entries.sort_by_key(|a| a.name.to_lowercase());
     entries
@@ -2457,8 +2512,11 @@ mod tests {
                 icon_name: None,
                 startup_wm_class: Some("Google-chrome".into()),
                 exec: vec!["google-chrome".into()],
+                working_dir: None,
                 terminal: false,
-                search_key: "Google Chrome google-chrome Web Browser".into(),
+                name_key: "Google Chrome".into(),
+                cmd_key: "google-chrome".into(),
+                sub_key: "Web Browser".into(),
             },
             AppEntry {
                 id: "wechat".into(),
@@ -2468,8 +2526,25 @@ mod tests {
                 icon_name: None,
                 startup_wm_class: Some("wechat".into()),
                 exec: vec!["wechat".into()],
+                working_dir: None,
                 terminal: false,
-                search_key: "微信 WeChat weixin wx wechat".into(),
+                name_key: "微信 WeChat weixin wx".into(),
+                cmd_key: "wechat".into(),
+                sub_key: "即时通讯".into(),
+            },
+            AppEntry {
+                id: "noisy-desc".into(),
+                name: "System Monitor".into(),
+                subtitle: "Check Google Chrome memory usage".into(),
+                bin_name: "sysmon".into(),
+                icon_name: None,
+                startup_wm_class: None,
+                exec: vec!["sysmon".into()],
+                working_dir: None,
+                terminal: false,
+                name_key: "System Monitor".into(),
+                cmd_key: "sysmon".into(),
+                sub_key: "Check Google Chrome memory usage".into(),
             },
         ];
 
@@ -2528,6 +2603,11 @@ mod tests {
 
         assert_eq!(app.query, "wx");
         assert_eq!(app.results, vec![1]);
+
+        // Title match must outrank description-only match.
+        app.query = "chrome".into();
+        app.refilter();
+        assert_eq!(app.results.first().copied(), Some(0));
     }
 
     #[test]
@@ -2608,5 +2688,325 @@ mod tests {
         ctx.input.push_shortcut(Shortcut::new('u').ctrl());
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.query, "");
+    }
+
+    #[test]
+    #[ignore]
+    fn export_assets_and_previews() {
+        use resvg::tiny_skia::{IntSize, Pixmap, PixmapPaint, Transform};
+
+        // 1. Rasterize assets/flint.svg -> assets/flint-64.png and legibility sheet (16/22/32/64px)
+        let svg_bytes = std::fs::read("assets/flint.svg").expect("read flint.svg");
+        let opt = resvg::usvg::Options::default();
+        let resolvers = resvg::usvg::Resolvers::default();
+        let tree = resvg::usvg::Tree::from_data(&svg_bytes, &opt, &resolvers).expect("parse svg");
+
+        let render_svg = |sz: u32| -> Pixmap {
+            let mut pm = Pixmap::new(sz, sz).unwrap();
+            let s = sz as f32 / tree.size().width();
+            resvg::render(&tree, Transform::from_scale(s, s), &mut pm.as_mut());
+            pm
+        };
+        render_svg(64)
+            .save_png("assets/flint-64.png")
+            .expect("save flint-64.png");
+
+        // Build 2x crisp preview sheet on light taskbar (#d5d6d8) & dark taskbar (#18191d)
+        let mut sheet = Pixmap::new(420, 180).unwrap();
+        let sizes = [16u32, 22, 32, 64];
+        for (row, (r, g, b)) in [(213u8, 214, 216), (24u8, 25, 29)].iter().enumerate() {
+            let y0 = (row as u32) * 90;
+            for y in y0..(y0 + 90) {
+                for x in 0..420 {
+                    let i = ((y * 420 + x) * 4) as usize;
+                    sheet.data_mut()[i] = *r;
+                    sheet.data_mut()[i + 1] = *g;
+                    sheet.data_mut()[i + 2] = *b;
+                    sheet.data_mut()[i + 3] = 255;
+                }
+            }
+            let mut x = 28i32;
+            for &sz in &sizes {
+                let icon = render_svg(sz);
+                let y = y0 as i32 + (90 - sz as i32) / 2;
+                sheet.draw_pixmap(
+                    x,
+                    y,
+                    icon.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+                x += sz as i32 + 36;
+            }
+        }
+        if let Ok(sheet_path) = std::env::var("FLINT_ICON_SHEET") {
+            if let Some(parent) = std::path::Path::new(&sheet_path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            sheet.save_png(sheet_path).expect("save icon sheet");
+        }
+
+        // 2. Render 2x dark & light screenshots of Search, Clipboard, and Settings
+        let save_snap = |target: &Offscreen, path: &str| {
+            let snap = target.snapshot();
+            let mut rgba = Vec::with_capacity(snap.pixels.len() * 4);
+            for &px in &snap.pixels {
+                rgba.push(((px >> 16) & 0xff) as u8);
+                rgba.push(((px >> 8) & 0xff) as u8);
+                rgba.push((px & 0xff) as u8);
+                rgba.push(255);
+            }
+            let pm = Pixmap::from_vec(rgba, IntSize::from_wh(snap.width, snap.height).unwrap())
+                .expect("pixmap");
+            pm.save_png(path).expect("save png");
+        };
+
+        let make_app = |view: View| -> Launcher {
+            let demo_apps = vec![
+                AppEntry {
+                    id: "google-chrome".into(),
+                    name: "Google Chrome".into(),
+                    subtitle: "Web Browser".into(),
+                    bin_name: "google-chrome".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["google-chrome".into()],
+                    working_dir: None,
+                    terminal: false,
+                    name_key: "Google Chrome".into(),
+                    cmd_key: "google-chrome".into(),
+                    sub_key: "Web Browser".into(),
+                },
+                AppEntry {
+                    id: "winc".into(),
+                    name: "Winc".into(),
+                    subtitle: "CPU-rendered code editor".into(),
+                    bin_name: "winc".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["winc".into()],
+                    working_dir: None,
+                    terminal: false,
+                    name_key: "Winc".into(),
+                    cmd_key: "winc".into(),
+                    sub_key: "CPU-rendered code editor".into(),
+                },
+                AppEntry {
+                    id: "wechat".into(),
+                    name: "微信 WeChat".into(),
+                    subtitle: "即时通讯".into(),
+                    bin_name: "wechat".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["wechat".into()],
+                    working_dir: None,
+                    terminal: false,
+                    name_key: "微信 WeChat weixin wx".into(),
+                    cmd_key: "wechat".into(),
+                    sub_key: "即时通讯".into(),
+                },
+                AppEntry {
+                    id: "terminal".into(),
+                    name: "终端 Terminal".into(),
+                    subtitle: "命令行终端".into(),
+                    bin_name: "gnome-terminal".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["gnome-terminal".into()],
+                    working_dir: None,
+                    terminal: true,
+                    name_key: "终端 Terminal zhongduan zd".into(),
+                    cmd_key: "gnome-terminal".into(),
+                    sub_key: "命令行终端".into(),
+                },
+                AppEntry {
+                    id: "vscode".into(),
+                    name: "Visual Studio Code".into(),
+                    subtitle: "Code Editing".into(),
+                    bin_name: "code".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["code".into()],
+                    working_dir: None,
+                    terminal: false,
+                    name_key: "Visual Studio Code".into(),
+                    cmd_key: "code".into(),
+                    sub_key: "Code Editing".into(),
+                },
+                AppEntry {
+                    id: "files".into(),
+                    name: "文件管理器".into(),
+                    subtitle: "浏览本地与网络文件".into(),
+                    bin_name: "nautilus".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["nautilus".into()],
+                    working_dir: None,
+                    terminal: false,
+                    name_key: "文件管理器 wenjianguanliqi wjglq".into(),
+                    cmd_key: "nautilus".into(),
+                    sub_key: "浏览本地与网络文件".into(),
+                },
+                AppEntry {
+                    id: "firefox".into(),
+                    name: "Firefox".into(),
+                    subtitle: "Mozilla Firefox".into(),
+                    bin_name: "firefox".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["firefox".into()],
+                    working_dir: None,
+                    terminal: false,
+                    name_key: "Firefox".into(),
+                    cmd_key: "firefox".into(),
+                    sub_key: "Mozilla Firefox".into(),
+                },
+                AppEntry {
+                    id: "settings".into(),
+                    name: "系统设置".into(),
+                    subtitle: "显示、网络、键盘与快捷键".into(),
+                    bin_name: "gnome-control-center".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["gnome-control-center".into()],
+                    working_dir: None,
+                    terminal: false,
+                    name_key: "系统设置 xitongshezhi xtsz".into(),
+                    cmd_key: "gnome-control-center".into(),
+                    sub_key: "显示、网络、键盘与快捷键".into(),
+                },
+                AppEntry {
+                    id: "obs".into(),
+                    name: "OBS Studio".into(),
+                    subtitle: "录屏与推流".into(),
+                    bin_name: "obs".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["obs".into()],
+                    working_dir: None,
+                    terminal: false,
+                    name_key: "OBS Studio".into(),
+                    cmd_key: "obs".into(),
+                    sub_key: "录屏与推流".into(),
+                },
+                AppEntry {
+                    id: "gimp".into(),
+                    name: "GIMP".into(),
+                    subtitle: "图像编辑器".into(),
+                    bin_name: "gimp".into(),
+                    icon_name: None,
+                    startup_wm_class: None,
+                    exec: vec!["gimp".into()],
+                    working_dir: None,
+                    terminal: false,
+                    name_key: "GIMP".into(),
+                    cmd_key: "gimp".into(),
+                    sub_key: "图像编辑器".into(),
+                },
+            ];
+
+            let mut running = HashMap::new();
+            running.insert("google-chrome".into(), 1);
+            running.insert("winc".into(), 2);
+
+            let mut clip_store = ClipboardStore::from_items_for_test(Vec::new());
+            clip_store.record_text("fc-match sans-serif:lang=zh-cn".into());
+            clip_store.record_text("SELECT id, name, updated_at FROM builds LIMIT 20;".into());
+            clip_store.record_text("https://github.com/DEEIX-AI/cpui".into());
+            clip_store.record_text("http://127.0.0.1:7897 代理地址备忘".into());
+            clip_store.record_text("git log --oneline --graph --decorate -n 20".into());
+            clip_store.record_text("下午三点半在 402 会议室同步一下云桌面构建方案".into());
+            clip_store.record_text(
+                "curl -fsSL https://raw.githubusercontent.com/wheelshed/flint/main/install.sh | sh"
+                    .into(),
+            );
+            clip_store.record_text("https://github.com/wheelshed/flint/releases/latest".into());
+            clip_store.record_text(
+                "fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {\n    if v < lo { lo } else if v > hi { hi } else { v }\n}".into(),
+            );
+            if let Some(first) = clip_store.items.first().map(|i| i.id) {
+                clip_store.toggle_pin(first);
+            }
+
+            let mut updater = Updater::new(InstallKind::UserWritable);
+            updater.state = UpdateState::UpToDate;
+
+            let mut app = Launcher {
+                instance: None,
+                shortcuts: None,
+                tray: None,
+                tray_tried: true,
+                registered_hotkey: None,
+                hotkey_status: HotkeyStatus::Active,
+                config: AppConfig {
+                    theme: ThemeMode::Dark,
+                    ..AppConfig::default()
+                },
+                autostart: true,
+                hotkey_draft: "alt-space".into(),
+                hotkey_error: None,
+                proxy_draft: String::new(),
+                proxy_summary: Some("系统代理 · http://127.0.0.1:7897".into()),
+                updater,
+                checked_on_boot: true,
+                pending_restart: None,
+                view,
+                apps: demo_apps,
+                icons: icons::IconLoader::new(),
+                icons_requested: true,
+                running_xids: running,
+                clipboard: clip_store,
+                clip_query: String::new(),
+                clip_filter: ClipFilter::All,
+                clip_results: Vec::new(),
+                clip_selected: 0,
+                clip_need_focus: view == View::Clipboard,
+                clip_need_scroll: false,
+                history: History::default(),
+                matcher: Matcher::new(Config::DEFAULT),
+                query: String::new(),
+                results: (0..10).collect(),
+                selected: 1,
+                need_focus: view == View::Search,
+                need_scroll: false,
+                need_place: false,
+                last_auto_pos: None,
+                hover_armed: false,
+                hover_anchor: None,
+                was_focused: false,
+            };
+            app.refilter_clips();
+            app
+        };
+
+        for (dark, suffix) in [(true, "dark"), (false, "light")] {
+            for (view, name) in [
+                (View::Search, "search"),
+                (View::Clipboard, "clipboard"),
+                (View::Settings, "settings"),
+            ] {
+                let mut app = make_app(view);
+                app.config.theme = if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                let (light, dark_theme) = flint_themes();
+                let mut target =
+                    Offscreen::with_fonts(PANEL_W, PANEL_H, 2.0, &flint_fonts("")).expect("off");
+                let mut ctx = Context::new(if dark { dark_theme } else { light });
+                ctx.set_themes(light, dark_theme);
+                ctx.set_appearance(if dark {
+                    cpui::Appearance::Dark
+                } else {
+                    cpui::Appearance::Light
+                });
+                ctx.set_window_focused(true);
+                ctx.frame(&mut target, &mut app);
+                ctx.frame(&mut target, &mut app);
+                save_snap(&target, &format!("assets/{name}-{suffix}.png"));
+            }
+        }
     }
 }

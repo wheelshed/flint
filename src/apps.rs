@@ -46,9 +46,14 @@ pub struct AppEntry {
     pub icon_name: Option<String>,
     pub startup_wm_class: Option<String>,
     pub exec: Vec<String>,
+    pub working_dir: Option<String>,
     pub terminal: bool,
-    /// Precomputed haystack: display name + full pinyin + initials + command basename + subtitle
-    pub search_key: String,
+    /// Tier 1 match haystack: display name + full pinyin + pinyin initials
+    pub name_key: String,
+    /// Tier 2 match haystack: command basename + desktop entry id
+    pub cmd_key: String,
+    /// Tier 3 match haystack: localized comment / generic name + pinyin initials
+    pub sub_key: String,
 }
 
 impl AppEntry {
@@ -58,13 +63,16 @@ impl AppEntry {
         };
 
         if self.terminal {
-            launch_in_terminal(program, args);
+            launch_in_terminal(program, args, self.working_dir.as_deref());
             return;
         }
 
         let mut cmd = Command::new(program);
         restore_child_env(&mut cmd);
         detach_process_group(&mut cmd);
+        if let Some(dir) = &self.working_dir {
+            cmd.current_dir(dir);
+        }
         let _ = cmd
             .args(args)
             .stdin(Stdio::null())
@@ -77,12 +85,25 @@ impl AppEntry {
 pub fn load_apps() -> Vec<AppEntry> {
     let locales = vec!["zh_CN".to_string(), "zh".to_string(), "en".to_string()];
     let entries = freedesktop_desktop_entry::desktop_entries(&locales);
+    let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
 
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
 
     for entry in entries {
-        if entry.no_display() {
+        if entry.no_display() || entry.hidden() {
+            continue;
+        }
+        if !desktop_should_show(
+            entry.only_show_in().as_deref(),
+            entry.not_show_in().as_deref(),
+            &current_desktop,
+        ) {
+            continue;
+        }
+        if let Some(try_exec) = entry.try_exec()
+            && !executable_exists(try_exec)
+        {
             continue;
         }
 
@@ -121,8 +142,10 @@ pub fn load_apps() -> Vec<AppEntry> {
         let (name_py_full, name_py_init) = extract_pinyin(&name);
         let (_, sub_py_init) = extract_pinyin(&subtitle);
 
-        let search_key =
-            format!("{name} {name_py_full} {name_py_init} {bin_name} {subtitle} {sub_py_init}");
+        let id = entry.id().to_string();
+        let name_key = format!("{name} {name_py_full} {name_py_init}");
+        let cmd_key = format!("{bin_name} {id}");
+        let sub_key = format!("{subtitle} {sub_py_init}");
 
         let icon_name = entry
             .icon()
@@ -134,21 +157,84 @@ pub fn load_apps() -> Vec<AppEntry> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let working_dir = entry
+            .path()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .map(String::from);
+
         apps.push(AppEntry {
-            id: entry.id().to_string(),
+            id,
             name,
             subtitle,
             bin_name,
             icon_name,
             startup_wm_class,
             exec,
+            working_dir,
             terminal: entry.terminal(),
-            search_key,
+            name_key,
+            cmd_key,
+            sub_key,
         });
     }
 
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
+}
+
+/// Desktop Entry Spec 1.5 Section 6 (`OnlyShowIn` / `NotShowIn`),
+/// matching Switchblade `libs/gui2/linux/os_linux_desktop.h:85-97`.
+fn desktop_should_show(
+    only_in: Option<&[&str]>,
+    not_in: Option<&[&str]>,
+    cur_desktop: &str,
+) -> bool {
+    let has_only = only_in.is_some_and(|list| !list.is_empty());
+    for cur in cur_desktop.split(':').filter(|s| !s.is_empty()) {
+        if let Some(list) = only_in
+            && list.contains(&cur)
+        {
+            return true;
+        }
+        if let Some(list) = not_in
+            && list.contains(&cur)
+        {
+            return false;
+        }
+    }
+    !has_only
+}
+
+fn executable_exists(try_exec: &str) -> bool {
+    let trimmed = try_exec.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return is_executable_file(path);
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(trimmed)))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 fn extract_pinyin(input: &str) -> (String, String) {
@@ -166,7 +252,7 @@ fn extract_pinyin(input: &str) -> (String, String) {
     (full, initials)
 }
 
-fn launch_in_terminal(program: &str, args: &[String]) {
+fn launch_in_terminal(program: &str, args: &[String], working_dir: Option<&str>) {
     let candidates = [
         std::env::var("TERMINAL").ok(),
         Some("x-terminal-emulator".to_string()),
@@ -185,6 +271,9 @@ fn launch_in_terminal(program: &str, args: &[String]) {
         let mut cmd = Command::new(&term);
         restore_child_env(&mut cmd);
         detach_process_group(&mut cmd);
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
         let spawned = cmd
             .arg(flag)
             .arg(program)
@@ -197,5 +286,23 @@ fn launch_in_terminal(program: &str, args: &[String]) {
         if spawned.is_ok() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn respects_only_show_in_and_not_show_in_order() {
+        assert!(desktop_should_show(None, None, "Nde"));
+        assert!(!desktop_should_show(Some(&["GNOME", "KDE"]), None, "Nde"));
+        assert!(desktop_should_show(Some(&["GNOME", "Nde"]), None, "Nde"));
+        assert!(!desktop_should_show(None, Some(&["Nde"]), "Nde"));
+        assert!(desktop_should_show(
+            Some(&["GNOME"]),
+            Some(&["KDE"]),
+            "GNOME:KDE"
+        ));
     }
 }

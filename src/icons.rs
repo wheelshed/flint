@@ -6,6 +6,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use cpui::{Bitmap, Waker};
 
 const RENDER_SIZE: u32 = 56;
+/// Reject pathological PNG icons (matching Switchblade `ICON_MAX_PNG_DIM = 4096u`).
+const MAX_PNG_DIM: u32 = 4096;
 
 pub struct IconLoader {
     tx: Sender<(String, Bitmap)>,
@@ -301,10 +303,50 @@ pub fn decode_icon(path: &Path) -> Option<Bitmap> {
     let bytes = fs::read(path).ok()?;
 
     match ext.as_str() {
-        "png" => Bitmap::from_png(&bytes).ok(),
+        "png" => decode_png_scaled(&bytes, RENDER_SIZE),
         "svg" => render_svg_to_bitmap(&bytes, RENDER_SIZE),
         _ => None,
     }
+}
+
+/// Decodes a PNG icon and downscales oversized sources (e.g. 256×256 / 512×512) to `max_size`
+/// so resident icon cache memory stays bounded (~12 KB per icon max).
+fn decode_png_scaled(bytes: &[u8], max_size: u32) -> Option<Bitmap> {
+    let (w, h) = parse_png_dimensions(bytes)?;
+    if w == 0 || h == 0 || w > MAX_PNG_DIM || h > MAX_PNG_DIM {
+        return None;
+    }
+
+    if w <= max_size && h <= max_size {
+        return Bitmap::from_png(bytes).ok();
+    }
+
+    let src = resvg::tiny_skia::Pixmap::decode_png(bytes).ok()?;
+    let scale = (max_size as f32 / w as f32).min(max_size as f32 / h as f32);
+    let tw = ((w as f32 * scale).round() as u32).clamp(1, max_size);
+    let th = ((h as f32 * scale).round() as u32).clamp(1, max_size);
+
+    let mut dst = resvg::tiny_skia::Pixmap::new(tw, th)?;
+    let paint = resvg::tiny_skia::PixmapPaint {
+        opacity: 1.0,
+        blend_mode: resvg::tiny_skia::BlendMode::Source,
+        quality: resvg::tiny_skia::FilterQuality::Bilinear,
+    };
+    let transform =
+        resvg::tiny_skia::Transform::from_scale(tw as f32 / w as f32, th as f32 / h as f32);
+    dst.draw_pixmap(0, 0, src.as_ref(), &paint, transform, None);
+
+    pixmap_to_bitmap(dst)
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG signature (8) + IHDR length (4) + "IHDR" (4) + width (4) + height (4) = 24 bytes
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((w, h))
 }
 
 fn render_svg_to_bitmap(bytes: &[u8], size: u32) -> Option<Bitmap> {
@@ -325,6 +367,12 @@ fn render_svg_to_bitmap(bytes: &[u8], size: u32) -> Option<Bitmap> {
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
+    pixmap_to_bitmap(pixmap)
+}
+
+fn pixmap_to_bitmap(pixmap: resvg::tiny_skia::Pixmap) -> Option<Bitmap> {
+    let w = pixmap.width();
+    let h = pixmap.height();
     // Convert premultiplied RGBA from tiny-skia into straight RGBA for cpui::Bitmap.
     let mut rgba = pixmap.take();
     let (chunks, _) = rgba.as_chunks_mut::<4>();
@@ -338,5 +386,5 @@ fn render_svg_to_bitmap(bytes: &[u8], size: u32) -> Option<Bitmap> {
         }
     }
 
-    Bitmap::from_rgba(size, size, rgba)
+    Bitmap::from_rgba(w, h, rgba)
 }

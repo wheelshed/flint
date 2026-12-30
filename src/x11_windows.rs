@@ -89,36 +89,69 @@ pub fn list_open_windows() -> Vec<OpenWindow> {
     };
     let root = screen.root;
 
-    let Ok(atom_cookie) = conn.intern_atom(false, b"_NET_CLIENT_LIST") else {
-        return Vec::new();
-    };
-    let Ok(atom_reply) = atom_cookie.reply() else {
-        return Vec::new();
-    };
-    let Ok(prop_cookie) =
-        conn.get_property(false, root, atom_reply.atom, AtomEnum::WINDOW, 0, u32::MAX)
-    else {
-        return Vec::new();
-    };
-    let Ok(prop_reply) = prop_cookie.reply() else {
-        return Vec::new();
-    };
-    let Some(client_ids) = prop_reply.value32() else {
-        return Vec::new();
-    };
+    // Pipeline atom lookups in one round-trip (Switchblade `os_linux_wm.c:475-486`):
+    // prefer `_NET_CLIENT_LIST_STACKING` walked top-to-bottom so the most recently
+    // active window of an app is focused first, and skip dock/desktop windows.
+    let c_stack = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING").ok();
+    let c_list = conn.intern_atom(false, b"_NET_CLIENT_LIST").ok();
+    let c_type = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE").ok();
+    let c_dock = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DOCK").ok();
+    let c_desktop = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DESKTOP").ok();
 
-    // Pipeline all WM_CLASS property requests in a single X11 round-trip instead of N serial RTTs.
+    let a_stack = c_stack.and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let a_list = c_list.and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let a_type = c_type.and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let a_dock = c_dock.and_then(|c| c.reply().ok()).map(|r| r.atom);
+    let a_desktop = c_desktop.and_then(|c| c.reply().ok()).map(|r| r.atom);
+
+    let mut client_ids: Vec<u32> = Vec::new();
+    if let Some(atom) = a_stack
+        && let Ok(cookie) = conn.get_property(false, root, atom, AtomEnum::WINDOW, 0, u32::MAX)
+        && let Ok(reply) = cookie.reply()
+        && let Some(vals) = reply.value32()
+    {
+        client_ids = vals.collect();
+        // Stacking order is bottom-to-top; reverse so most recent/top window comes first.
+        client_ids.reverse();
+    }
+    if client_ids.is_empty()
+        && let Some(atom) = a_list
+        && let Ok(cookie) = conn.get_property(false, root, atom, AtomEnum::WINDOW, 0, u32::MAX)
+        && let Ok(reply) = cookie.reply()
+        && let Some(vals) = reply.value32()
+    {
+        client_ids = vals.collect();
+    }
+    if client_ids.is_empty() {
+        return Vec::new();
+    }
+
+    // Pipeline WM_CLASS and _NET_WM_WINDOW_TYPE requests in a single X11 round-trip.
     let cookies: Vec<_> = client_ids
+        .into_iter()
         .filter_map(|xid| {
-            conn.get_property(false, xid, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 1024)
-                .ok()
-                .map(|cookie| (xid, cookie))
+            let cls = conn
+                .get_property(false, xid, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 1024)
+                .ok()?;
+            let wtype = a_type.and_then(|atom| {
+                conn.get_property(false, xid, atom, AtomEnum::ATOM, 0, 16)
+                    .ok()
+            });
+            Some((xid, cls, wtype))
         })
         .collect();
 
     let mut result = Vec::with_capacity(cookies.len());
-    for (xid, cookie) in cookies {
-        let Ok(cls_reply) = cookie.reply() else {
+    for (xid, cls_cookie, type_cookie) in cookies {
+        if let Some(tc) = type_cookie
+            && let Ok(tr) = tc.reply()
+            && let Some(mut types) = tr.value32()
+            && types.any(|t| Some(t) == a_dock || Some(t) == a_desktop)
+        {
+            continue;
+        }
+
+        let Ok(cls_reply) = cls_cookie.reply() else {
             continue;
         };
         let wm_class: Vec<String> = cls_reply

@@ -8,6 +8,10 @@ use cpui::{Bitmap, ClipboardImage, Waker};
 use serde::{Deserialize, Serialize};
 
 const MAX_ITEMS: usize = 200;
+/// Cap decoded preview bitmaps held in memory while browsing Clipboard History.
+const MAX_CACHED_BITMAPS: usize = 4;
+/// Bound secret-pattern scanning to the leading 64 KB (Switchblade `CLIP_SECRET_SCAN_MAX_BYTES`).
+const SECRET_SCAN_MAX_BYTES: usize = 65_536;
 #[cfg(target_os = "linux")]
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 #[cfg(target_os = "linux")]
@@ -38,14 +42,17 @@ pub enum ClipFilter {
     All,
     Pinned,
     Links,
+    Code,
     Images,
 }
 
 impl ClipFilter {
-    pub const ALL: [ClipFilter; 4] = [
+    /// 5 filter chips matching Switchblade (`view_clipboard.blood`: All, Pinned, Links, Code, Images).
+    pub const ALL: [ClipFilter; 5] = [
         ClipFilter::All,
         ClipFilter::Pinned,
         ClipFilter::Links,
+        ClipFilter::Code,
         ClipFilter::Images,
     ];
 
@@ -54,6 +61,7 @@ impl ClipFilter {
             ClipFilter::All => "全部",
             ClipFilter::Pinned => "已固定",
             ClipFilter::Links => "链接",
+            ClipFilter::Code => "代码",
             ClipFilter::Images => "图片",
         }
     }
@@ -62,7 +70,8 @@ impl ClipFilter {
         match self {
             ClipFilter::All => ClipFilter::Pinned,
             ClipFilter::Pinned => ClipFilter::Links,
-            ClipFilter::Links => ClipFilter::Images,
+            ClipFilter::Links => ClipFilter::Code,
+            ClipFilter::Code => ClipFilter::Images,
             ClipFilter::Images => ClipFilter::All,
         }
     }
@@ -72,6 +81,7 @@ impl ClipFilter {
             ClipFilter::All => true,
             ClipFilter::Pinned => item.pinned,
             ClipFilter::Links => item.kind == ClipKind::Link,
+            ClipFilter::Code => item.kind == ClipKind::Code,
             ClipFilter::Images => item.kind == ClipKind::Image,
         }
     }
@@ -253,7 +263,7 @@ impl ClipboardStore {
     }
 
     pub fn record_text(&mut self, text: String) -> bool {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || looks_like_secret(&text) {
             return false;
         }
         let hash = fnv1a_64(text.as_bytes());
@@ -315,18 +325,19 @@ impl ClipboardStore {
             return true;
         }
 
-        let Some(bitmap) = Bitmap::from_png(&png).ok() else {
+        // Parse PNG header for dimensions without decoding full RGBA into resident RAM.
+        let Some(size) = parse_png_size(&png) else {
             return false;
         };
-        let size = bitmap.size();
         let id = self.next_id;
         self.next_id += 1;
         let filename = format!("{id}.png");
-        let _ = fs::create_dir_all(&self.dir);
-        if fs::write(self.dir.join(&filename), &png).is_err() {
+        if ensure_private_dir(&self.dir).is_err() {
             return false;
         }
-        self.bitmaps.insert(id, bitmap);
+        if write_private_file(&self.dir.join(&filename), &png).is_err() {
+            return false;
+        }
         self.items.push(ClipItem {
             id,
             kind: ClipKind::Image,
@@ -388,12 +399,21 @@ impl ClipboardStore {
         }
         let id = item.id;
         if !self.bitmaps.contains_key(&id) {
+            if self.bitmaps.len() >= MAX_CACHED_BITMAPS {
+                self.bitmaps.clear();
+            }
             let file = item.image_file.as_ref()?;
             let bytes = fs::read(self.dir.join(file)).ok()?;
             let bmp = Bitmap::from_png(&bytes).ok()?;
             self.bitmaps.insert(id, bmp);
         }
         self.bitmaps.get(&id)
+    }
+
+    /// Drops decoded preview bitmaps when leaving Clipboard History or hiding the window
+    /// so background resident memory stays flat.
+    pub fn release_cached_bitmaps(&mut self) {
+        self.bitmaps.clear();
     }
 
     fn evict_excess(&mut self) {
@@ -412,7 +432,7 @@ impl ClipboardStore {
     }
 
     fn save(&self) {
-        if fs::create_dir_all(&self.dir).is_err() {
+        if ensure_private_dir(&self.dir).is_err() {
             return;
         }
         let path = self.dir.join("history.json");
@@ -420,11 +440,112 @@ impl ClipboardStore {
             let tmp = self
                 .dir
                 .join(format!("history.json.tmp.{}", std::process::id()));
-            if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
+            if write_private_file(&tmp, json.as_bytes()).is_ok() && fs::rename(&tmp, &path).is_err()
+            {
                 let _ = fs::remove_file(&tmp);
             }
         }
     }
+}
+
+fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn parse_png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// High-confidence secret detector modeled after Switchblade (`src/clipboard/clip_secrets.blood`).
+/// Skips PEM private keys and common high-entropy API tokens so secrets never hit plaintext history.
+pub fn looks_like_secret(text: &str) -> bool {
+    let scan_end = text.floor_char_boundary(text.len().min(SECRET_SCAN_MAX_BYTES));
+    let slice = &text[..scan_end];
+
+    if slice.contains("-----BEGIN ") && slice.contains(" PRIVATE KEY-----") {
+        return true;
+    }
+
+    for token in slice.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        if token.len() < 20 {
+            continue;
+        }
+        if let Some(rest) = token
+            .strip_prefix("ghp_")
+            .or_else(|| token.strip_prefix("gho_"))
+            .or_else(|| token.strip_prefix("ghu_"))
+            .or_else(|| token.strip_prefix("ghs_"))
+            && rest.len() >= 30
+            && has_varied_chars(rest)
+        {
+            return true;
+        }
+        if let Some(rest) = token.strip_prefix("github_pat_")
+            && rest.len() >= 40
+            && has_varied_chars(rest)
+        {
+            return true;
+        }
+        if let Some(rest) = token
+            .strip_prefix("sk-proj-")
+            .or_else(|| token.strip_prefix("sk-ant-"))
+            && rest.len() >= 24
+            && has_varied_chars(rest)
+        {
+            return true;
+        }
+        if token.len() == 20
+            && token.starts_with("AKIA")
+            && token[4..]
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && has_varied_chars(&token[4..])
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn has_varied_chars(s: &str) -> bool {
+    let mut seen = [false; 128];
+    let mut distinct = 0usize;
+    for b in s.bytes() {
+        let idx = usize::from(b);
+        if idx < 128 && !seen[idx] {
+            seen[idx] = true;
+            distinct += 1;
+            if distinct >= 6 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn classify_text(text: &str) -> ClipKind {
@@ -532,6 +653,7 @@ mod linux_watcher {
         property: Atom,
         timestamp: Atom,
         kde_secret: Atom,
+        concealed_secret: Atom,
     }
 
     impl Atoms {
@@ -553,6 +675,7 @@ mod linux_watcher {
                 property: get(b"FLINT_CLIP_DATA")?,
                 timestamp: get(b"TIMESTAMP")?,
                 kde_secret: get(b"x-kde-passwordManagerHint")?,
+                concealed_secret: get(b"application/x-nspasteboard-concealed")?,
             })
         }
     }
@@ -671,8 +794,8 @@ mod linux_watcher {
             .map(u32::from_ne_bytes)
             .collect();
 
-        // Skip password manager secrets (KeePassXC / Bitwarden / KDE convention).
-        if targets.contains(&atoms.kde_secret) {
+        // Skip password manager secrets (KeePassXC / Bitwarden / KDE / concealed convention).
+        if targets.contains(&atoms.kde_secret) || targets.contains(&atoms.concealed_secret) {
             return None;
         }
 
@@ -825,5 +948,19 @@ mod tests {
         assert!(store.record_text("first note".into()));
         assert_eq!(store.items.len(), 2);
         assert!(store.items[0].pinned);
+    }
+
+    #[test]
+    fn skips_high_confidence_secrets_without_false_positives() {
+        assert!(looks_like_secret(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef\n-----END OPENSSH PRIVATE KEY-----"
+        ));
+        assert!(looks_like_secret(
+            "ghp_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"
+        ));
+        assert!(looks_like_secret("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!looks_like_secret("AKIA0000000000000000"));
+        assert!(!looks_like_secret("fn main() { println!(\"hello\"); }"));
+        assert!(!looks_like_secret("https://github.com/wheelshed/flint"));
     }
 }

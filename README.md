@@ -1,31 +1,28 @@
 <div align="center">
   <img src="assets/flint.svg" width="72" height="72" alt="Flint" />
   <h1>Flint</h1>
-  <p>更轻、更快的 Linux 桌面启动器，完全在 CPU 上渲染。</p>
+  <p>更轻、更快的 Linux 桌面启动器，基于 <a href="https://github.com/DEEIX-AI/cpui">CPUI</a> 纯 CPU 渲染。</p>
   <p>
     <a href="https://github.com/wheelshed/flint/actions/workflows/ci.yml"><img src="https://github.com/wheelshed/flint/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License" /></a>
     <a href="https://github.com/wheelshed/flint/releases/latest"><img src="https://img.shields.io/github/v/release/wheelshed/flint?color=orange" alt="Release" /></a>
   </p>
-</div>
-
-Flint 是用 Rust 和 [CPUI](https://github.com/DEEIX-AI/cpui) 构建的原生 Linux 桌面启动器。它完全在 CPU 上渲染，不依赖浏览器运行时或 GPU，安装包约 6 MB，日常主力机与低配环境都能流畅运行。
-
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/search-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/search-light.png" />
-    <img src="assets/search-dark.png" width="680" alt="Flint 应用搜索" />
-  </picture>
+  <p>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/search-dark.png" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/search-light.png" />
+      <img src="assets/search-dark.png" width="680" alt="Flint 应用搜索" />
+    </picture>
+  </p>
 </div>
 
 ## 特点
 
-- **原生。** Rust 单文件编译，不依赖 Electron 或浏览器运行时；全局快捷键、窗口切回、系统托盘与剪贴板均直接调用系统接口。
-- **轻量。** 预编译压缩包约 6 MB，纯 CPU 渲染、不占显存、不依赖 GPU 加速，在老旧电脑、虚拟机和云桌面上同样流畅。
-- **快搜与切窗。** 扫描 `.desktop` 应用与真实图标，支持应用名、命令、全拼及首字母模糊匹配并按频率排序；回车优先切回已开窗口，`Shift+Enter` 强制新开实例。
-- **剪贴板历史。** 记录文本、链接、代码与 PNG 图片，支持双栏预览、分类过滤、固定与去重，自动跳过密码管理器敏感项。
-- **常驻即用。** 单实例常驻托盘，支持浅/深色主题、自定义热键、XDG 开机自启，以及感知系统代理的 GitHub Releases 内置更新。
+- **原生**：Rust 单文件编译，不依赖 Electron 或浏览器运行时；全局快捷键、窗口切回、系统托盘与剪贴板均直接调用系统接口。
+- **轻量**：预编译压缩包约 6 MB，纯 CPU 渲染、不占显存、不依赖 GPU 加速，主力机与无 GPU 低配环境都能流畅运行。
+- **快搜与切窗**：扫描 `.desktop` 应用与真实图标，支持应用名、命令、全拼及首字母模糊匹配并按频率排序；回车优先切回最近活跃窗口，`Shift+Enter` 强制新开实例。
+- **剪贴板历史**：记录文本、链接、代码与 PNG 图片，支持双栏预览、分类过滤、固定与去重，自动跳过密码管理器与常见密钥。
+- **常驻即用**：单实例常驻托盘，支持浅/深色主题、自定义热键、XDG 开机自启，以及感知系统代理的 GitHub Releases 内置更新。
 
 ## 安装
 
