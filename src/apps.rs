@@ -33,6 +33,7 @@ pub struct AppEntry {
     pub name: String,
     pub subtitle: String,
     pub bin_name: String,
+    pub icon_name: Option<String>,
     pub startup_wm_class: Option<String>,
     pub exec: Vec<String>,
     pub terminal: bool,
@@ -112,6 +113,11 @@ pub fn load_apps() -> Vec<AppEntry> {
         let search_key =
             format!("{name} {name_py_full} {name_py_init} {bin_name} {subtitle} {sub_py_init}");
 
+        let icon_name = entry
+            .icon()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let startup_wm_class = entry
             .startup_wm_class()
             .map(|s| s.trim().to_string())
@@ -122,6 +128,7 @@ pub fn load_apps() -> Vec<AppEntry> {
             name,
             subtitle,
             bin_name,
+            icon_name,
             startup_wm_class,
             exec,
             terminal: entry.terminal(),

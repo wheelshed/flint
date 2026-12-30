@@ -1,6 +1,7 @@
 mod apps;
 mod config;
 mod history;
+mod icons;
 mod install;
 mod proxy;
 mod updater;
@@ -139,6 +140,8 @@ struct Launcher {
     pending_restart: Option<bool>,
     view: View,
     apps: Vec<AppEntry>,
+    icons: icons::IconLoader,
+    icons_requested: bool,
     open_windows: Vec<x11_windows::OpenWindow>,
     history: History,
     matcher: Matcher,
@@ -199,6 +202,8 @@ impl Launcher {
             pending_restart: None,
             view: View::Search,
             apps,
+            icons: icons::IconLoader::new(),
+            icons_requested: false,
             open_windows,
             history,
             matcher: Matcher::new(Config::DEFAULT),
@@ -295,7 +300,26 @@ impl Launcher {
 
     fn reload_apps(&mut self) {
         self.apps = load_apps();
+        self.icons.cache.clear();
+        self.icons_requested = false;
         self.refilter();
+    }
+
+    fn request_icons(&mut self, waker: cpui::Waker) {
+        if self.icons_requested {
+            return;
+        }
+        self.icons_requested = true;
+        let items: Vec<(String, String)> = self
+            .apps
+            .iter()
+            .filter_map(|a| {
+                a.icon_name
+                    .as_ref()
+                    .map(|icon| (a.id.clone(), icon.clone()))
+            })
+            .collect();
+        self.icons.load_for(items, waker);
     }
 
     fn refilter(&mut self) {
@@ -377,6 +401,7 @@ impl Launcher {
         let shift_held = ui.input().shift;
         let submit = ui.take_key(Key::Enter);
         let escape = ui.take_key(Key::Escape);
+        let edit_cmd = capture_input_edit_cmd(ui);
 
         if move_down {
             self.move_selection(1);
@@ -423,7 +448,11 @@ impl Launcher {
                 if std::mem::take(&mut self.need_focus) {
                     ui.focus(&input);
                 }
-                if input.changed() {
+                let mut query_changed = input.changed();
+                if let Some(cmd) = edit_cmd {
+                    query_changed |= apply_input_edit_cmd(ui, &input, &mut self.query, cmd);
+                }
+                if query_changed {
                     self.refilter();
                 }
 
@@ -503,29 +532,33 @@ impl Launcher {
                                                 }
                                                 ui.container(bar_style).children(|_| {});
 
-                                                // 28x28 softly tinted monogram / terminal badge
-                                                ui.container(
-                                                    Style::row()
-                                                        .w(28)
-                                                        .h(28)
-                                                        .rounded(7)
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .bg(badge_bg),
-                                                )
-                                                .children(|ui| {
-                                                    if app.terminal {
-                                                        ui.icon(IconName::Terminal)
-                                                            .size(14)
-                                                            .text_color(badge_fg);
-                                                    } else {
-                                                        let initial = app_initial(&app.name);
-                                                        ui.text(initial)
-                                                            .text_sm()
-                                                            .font_semibold()
-                                                            .text_color(badge_fg);
-                                                    }
-                                                });
+                                                // 28x28 real app icon (if resolved) or softly tinted monogram
+                                                if let Some(bmp) = self.icons.get(&app.id) {
+                                                    ui.image(bmp).size(28, 28);
+                                                } else {
+                                                    ui.container(
+                                                        Style::row()
+                                                            .w(28)
+                                                            .h(28)
+                                                            .rounded(7)
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .bg(badge_bg),
+                                                    )
+                                                    .children(|ui| {
+                                                        if app.terminal {
+                                                            ui.icon(IconName::Terminal)
+                                                                .size(14)
+                                                                .text_color(badge_fg);
+                                                        } else {
+                                                            let initial = app_initial(&app.name);
+                                                            ui.text(initial)
+                                                                .text_sm()
+                                                                .font_semibold()
+                                                                .text_color(badge_fg);
+                                                        }
+                                                    });
+                                                }
 
                                                 // Title + subtitle
                                                 ui.container(Style::column().gap(1).w_fill())
@@ -1096,6 +1129,9 @@ impl App for Launcher {
                 .start_check(self.config.proxy.clone(), waker.clone());
         }
 
+        self.request_icons(waker.clone());
+        self.icons.poll();
+
         let auto_mode =
             self.config.update_mode == UpdateMode::Auto && self.updater.supports_silent_auto();
         self.updater.poll(auto_mode, &self.config.proxy, &waker);
@@ -1196,6 +1232,7 @@ impl App for Launcher {
         }
         if ui.shortcut_pressed(Shortcut::new('r').ctrl()) {
             self.reload_apps();
+            self.request_icons(ui.waker());
         }
         if ui.shortcut_pressed(Shortcut::new(',').ctrl()) {
             match self.view {
@@ -1217,6 +1254,144 @@ impl App for Launcher {
             View::Settings => self.ui_settings(ui, p),
         });
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputEditCmd {
+    DeleteWordBack,
+    DeleteWordForward,
+    ClearToStart,
+    SelectAll,
+}
+
+/// Captures common readline/OS editing shortcuts that `cpui 0.4.3`'s `text_input`
+/// does not handle natively (notably `Ctrl+Backspace`, `Ctrl+W`, `Ctrl+U`, `Ctrl+Delete`).
+/// Reads `ui.input().shortcuts` directly because `text_input` claims `KeySet::EDITING`
+/// (which includes `Backspace`/`Delete`) and would otherwise hide `Ctrl+Backspace` from
+/// `ui.shortcut_pressed`.
+fn capture_input_edit_cmd(ui: &mut Ui<'_>) -> Option<InputEditCmd> {
+    let has = |sc: Shortcut| ui.input().shortcuts.contains(&sc);
+
+    if has(Shortcut::new(Key::Backspace).ctrl())
+        || has(Shortcut::new(Key::Backspace).alt())
+        || has(Shortcut::new('w').ctrl())
+    {
+        ui.take_key(Key::Backspace);
+        return Some(InputEditCmd::DeleteWordBack);
+    }
+    if has(Shortcut::new(Key::Delete).ctrl()) || has(Shortcut::new(Key::Delete).alt()) {
+        ui.take_key(Key::Delete);
+        return Some(InputEditCmd::DeleteWordForward);
+    }
+    if has(Shortcut::new('u').ctrl()) {
+        return Some(InputEditCmd::ClearToStart);
+    }
+    if has(Shortcut::new('l').ctrl()) {
+        return Some(InputEditCmd::SelectAll);
+    }
+    None
+}
+
+fn apply_input_edit_cmd(
+    ui: &mut Ui<'_>,
+    input: &cpui::Response,
+    text: &mut String,
+    cmd: InputEditCmd,
+) -> bool {
+    let sel = ui
+        .text_selection(input)
+        .map(|s| s.range())
+        .unwrap_or(text.len()..text.len());
+    let start = sel.start.min(text.len());
+    let end = sel.end.min(text.len());
+
+    match cmd {
+        InputEditCmd::SelectAll => {
+            ui.focus(input);
+            ui.select_text(input, 0..text.len());
+            false
+        }
+        InputEditCmd::ClearToStart => {
+            let del_end = if start != end { end } else { start };
+            if del_end == 0 {
+                return false;
+            }
+            text.drain(0..del_end);
+            ui.select_text(input, 0..0);
+            true
+        }
+        InputEditCmd::DeleteWordBack => {
+            let range = if start != end {
+                start..end
+            } else {
+                prev_word_boundary(text, start)..start
+            };
+            if range.is_empty() {
+                return false;
+            }
+            let caret = range.start;
+            text.drain(range);
+            ui.select_text(input, caret..caret);
+            true
+        }
+        InputEditCmd::DeleteWordForward => {
+            let range = if start != end {
+                start..end
+            } else {
+                end..next_word_boundary(text, end)
+            };
+            if range.is_empty() {
+                return false;
+            }
+            let caret = range.start;
+            text.drain(range);
+            ui.select_text(input, caret..caret);
+            true
+        }
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn prev_word_boundary(text: &str, pos: usize) -> usize {
+    let prefix = &text[..pos.min(text.len())];
+    let mut chars = prefix.char_indices().rev().peekable();
+    // Skip whitespace/separators immediately left of the cursor
+    while let Some(&(_, c)) = chars.peek() {
+        if is_word_char(c) {
+            break;
+        }
+        chars.next();
+    }
+    // Skip the word itself
+    let mut boundary = 0;
+    for (idx, c) in chars {
+        if !is_word_char(c) {
+            boundary = idx + c.len_utf8();
+            break;
+        }
+    }
+    boundary
+}
+
+fn next_word_boundary(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    let suffix = &text[pos..];
+    let mut chars = suffix.char_indices().peekable();
+    while let Some(&(_, c)) = chars.peek() {
+        if is_word_char(c) {
+            break;
+        }
+        chars.next();
+    }
+    for (idx, c) in chars {
+        if !is_word_char(c) {
+            return pos + idx;
+        }
+    }
+    text.len()
 }
 
 fn app_initial(name: &str) -> String {
@@ -1335,6 +1510,7 @@ mod tests {
                 name: "Google Chrome".into(),
                 subtitle: "Web Browser".into(),
                 bin_name: "google-chrome".into(),
+                icon_name: None,
                 startup_wm_class: Some("Google-chrome".into()),
                 exec: vec!["google-chrome".into()],
                 terminal: false,
@@ -1345,6 +1521,7 @@ mod tests {
                 name: "微信 WeChat".into(),
                 subtitle: "即时通讯".into(),
                 bin_name: "wechat".into(),
+                icon_name: None,
                 startup_wm_class: Some("wechat".into()),
                 exec: vec!["wechat".into()],
                 terminal: false,
@@ -1370,6 +1547,8 @@ mod tests {
             pending_restart: None,
             view: View::Search,
             apps: demo_apps,
+            icons: icons::IconLoader::new(),
+            icons_requested: true,
             open_windows: Vec::new(),
             history: History::default(),
             matcher: Matcher::new(Config::DEFAULT),
@@ -1396,5 +1575,74 @@ mod tests {
 
         assert_eq!(app.query, "wx");
         assert_eq!(app.results, vec![1]);
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_previous_word() {
+        assert_eq!(prev_word_boundary("google chrome", 13), 7);
+        assert_eq!(prev_word_boundary("google chrome  ", 15), 7);
+        assert_eq!(prev_word_boundary("google-chrome", 13), 7);
+        assert_eq!(prev_word_boundary("google", 6), 0);
+        assert_eq!(next_word_boundary("google chrome", 0), 6);
+        assert_eq!(next_word_boundary("google chrome", 6), 13);
+
+        let mut app = Launcher {
+            instance: None,
+            shortcuts: None,
+            tray: None,
+            tray_tried: true,
+            registered_hotkey: None,
+            hotkey_status: HotkeyStatus::Active,
+            config: AppConfig::default(),
+            autostart: false,
+            hotkey_draft: "alt-space".into(),
+            hotkey_error: None,
+            proxy_draft: String::new(),
+            proxy_summary: None,
+            updater: Updater::new(InstallKind::UserWritable),
+            checked_on_boot: true,
+            pending_restart: None,
+            view: View::Search,
+            apps: Vec::new(),
+            icons: icons::IconLoader::new(),
+            icons_requested: true,
+            open_windows: Vec::new(),
+            history: History::default(),
+            matcher: Matcher::new(Config::DEFAULT),
+            query: "google chrome".into(),
+            results: Vec::new(),
+            selected: 0,
+            need_focus: true,
+            need_scroll: false,
+            was_focused: false,
+        };
+
+        let mut target = Offscreen::new(640.0, 480.0, 1.0).expect("offscreen");
+        let (light, dark) = flint_themes();
+        let mut ctx = Context::new(dark);
+        ctx.set_themes(light, dark);
+        ctx.set_window_focused(true);
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input = Input::default();
+        ctx.input
+            .push_shortcut(Shortcut::new(Key::Backspace).ctrl());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.query, "google ");
+
+        ctx.input = Input::default();
+        ctx.input.push_shortcut(Shortcut::new('w').ctrl());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.query, "");
+
+        ctx.input = Input::default();
+        ctx.input.text.push_str("hello world");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.query, "hello world");
+
+        ctx.input = Input::default();
+        ctx.input.push_shortcut(Shortcut::new('u').ctrl());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.query, "");
     }
 }
