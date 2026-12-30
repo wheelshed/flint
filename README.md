@@ -11,10 +11,13 @@
 
 Flint 是用 Rust 和 [CPUI](https://github.com/DEEIX-AI/cpui) 构建的原生 Linux 桌面启动器。它完全在 CPU 上渲染，不依赖浏览器运行时或 GPU，安装包约 6 MB，日常主力机与低配环境都能流畅运行。
 
-<p>
-  <img src="assets/search-light.png" width="49%" alt="浅色主题下的应用搜索" />
-  <img src="assets/search-dark.png" width="49%" alt="深色主题下的应用搜索" />
-</p>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/search-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/search-light.png" />
+    <img src="assets/search-dark.png" width="680" alt="Flint 应用搜索" />
+  </picture>
+</div>
 
 ## 特点
 
@@ -49,14 +52,19 @@ curl -fsSL https://raw.githubusercontent.com/wheelshed/flint/main/install.sh | s
 
 ## 界面
 
-<p>
-  <img src="assets/clipboard-light.png" width="49%" alt="浅色主题下的剪贴板历史" />
-  <img src="assets/clipboard-dark.png" width="49%" alt="深色主题下的剪贴板历史" />
-</p>
-<p>
-  <img src="assets/settings-light.png" width="49%" alt="浅色主题下的设置" />
-  <img src="assets/settings-dark.png" width="49%" alt="深色主题下的设置" />
-</p>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/clipboard-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/clipboard-light.png" />
+    <img src="assets/clipboard-dark.png" width="680" alt="Flint 剪贴板历史" />
+  </picture>
+  <br /><br />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/settings-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/settings-light.png" />
+    <img src="assets/settings-dark.png" width="680" alt="Flint 设置" />
+  </picture>
+</div>
 
 ## 平台
 
