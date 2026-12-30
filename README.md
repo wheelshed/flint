@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/flint.svg" width="72" height="72" alt="Flint logo" />
   <h1>Flint</h1>
-  <p>更轻、更快的 Linux 桌面启动器。按下快捷键即刻搜索应用、切回已开窗口或检索剪贴板；基于 Rust 与 <a href="https://github.com/DEEIX-AI/cpui">cpui</a> 纯 CPU 渲染，无浏览器运行时，主力机上轻快不占显存，老旧电脑、虚拟机等低配环境也同样顺手。</p>
+  <p>更轻、更快的 Linux 桌面启动器，基于 <a href="https://github.com/DEEIX-AI/cpui">cpui</a> 纯 CPU 渲染。</p>
   <p>
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/search-dark.png" />
