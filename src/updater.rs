@@ -3,11 +3,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, SystemTime};
 
 use cpui::Waker;
 
 use crate::install::InstallKind;
 use crate::proxy::{self, ProxyConfig};
+
+/// Minimum wall-clock interval between automatic background update checks (handles VM suspend/resume).
+const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 /// Pending relaunch mode after `cpui::run` exits:
 /// `0` = none, `1` = relaunch visible, `2` = relaunch `--hidden`.
@@ -49,6 +53,7 @@ pub struct Updater {
     rx: Receiver<UpdateMsg>,
     pub kind: InstallKind,
     pub state: UpdateState,
+    last_checked: Option<SystemTime>,
 }
 
 impl Updater {
@@ -59,11 +64,34 @@ impl Updater {
             rx,
             kind,
             state: UpdateState::Idle,
+            last_checked: None,
         }
     }
 
     pub fn supports_silent_auto(&self) -> bool {
         self.kind == InstallKind::UserWritable
+    }
+
+    /// Triggers a background update check if none has run yet or more than 6 hours have elapsed.
+    pub fn maybe_auto_check(&mut self, custom_proxy: String, waker: Waker) {
+        if matches!(
+            self.state,
+            UpdateState::Checking
+                | UpdateState::Available(_)
+                | UpdateState::Downloading(_)
+                | UpdateState::ReadyToRestart(_)
+        ) {
+            return;
+        }
+        let due = self.last_checked.is_none_or(|t| {
+            SystemTime::now()
+                .duration_since(t)
+                .unwrap_or(AUTO_CHECK_INTERVAL)
+                >= AUTO_CHECK_INTERVAL
+        });
+        if due {
+            self.start_check(custom_proxy, waker);
+        }
     }
 
     pub fn start_check(&mut self, custom_proxy: String, waker: Waker) {
@@ -73,6 +101,7 @@ impl Updater {
         ) {
             return;
         }
+        self.last_checked = Some(SystemTime::now());
         self.state = UpdateState::Checking;
         let tx = self.tx.clone();
         std::thread::spawn(move || {

@@ -1284,7 +1284,7 @@ impl App for Launcher {
         if !self.checked_on_boot {
             self.checked_on_boot = true;
             self.updater
-                .start_check(self.config.proxy.clone(), waker.clone());
+                .maybe_auto_check(self.config.proxy.clone(), waker.clone());
         }
 
         self.request_icons(waker.clone());
@@ -1360,6 +1360,8 @@ impl App for Launcher {
                 app.hide_window(Window::MAIN);
             } else {
                 self.prepare_show();
+                self.updater
+                    .maybe_auto_check(self.config.proxy.clone(), app.waker());
                 app.focus_window_with_token(Window::MAIN, activation_token.as_deref());
             }
         }
