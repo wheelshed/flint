@@ -1,5 +1,8 @@
 <div align="center">
-  <img src="assets/flint.svg" width="72" height="72" alt="Flint" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/flint-dark.svg" />
+    <img src="assets/flint.svg" width="72" height="72" alt="Flint" />
+  </picture>
   <h1>Flint</h1>
   <p>更轻、更快的 Linux 桌面启动器，基于 <a href="https://github.com/DEEIX-AI/cpui">CPUI</a> 纯 CPU 渲染。</p>
   <p>

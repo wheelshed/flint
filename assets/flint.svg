@@ -1,18 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="flint-body" x1="0.2" y1="0.05" x2="0.8" y2="0.95">
-      <stop offset="0%" stop-color="#fb923c"/>
-      <stop offset="52%" stop-color="#f97316"/>
-      <stop offset="100%" stop-color="#dc2626"/>
-    </linearGradient>
-    <linearGradient id="flint-facet" x1="0.5" y1="0" x2="0.5" y2="1">
-      <stop offset="0%" stop-color="#fde047"/>
-      <stop offset="100%" stop-color="#fb923c"/>
-    </linearGradient>
-  </defs>
-  <!-- Background-free geometric flint spark / flame silhouette sized for 16px-64px legibility -->
-  <path d="M68 10C66 28 50 38 40 53C29 69 27 89 39 104C47 114 58 118 68 118C88 118 103 102 103 80C103 61 92 47 82 37C84 48 80 56 74 60C80 41 78 21 68 10Z" fill="url(#flint-body)"/>
-  <!-- Bright inner spark core for instant contrast on both light and dark taskbars -->
-  <path d="M66 56C63 68 53 75 53 88C53 98 60 105 68 105C78 105 84 97 84 86C84 74 75 66 66 56Z" fill="url(#flint-facet)"/>
-  <path d="M67 74C64 81 61 85 61 91C61 96 64 99 68 99C73 99 76 95 76 90C76 84 72 80 67 74Z" fill="#fffbeb"/>
+  <!-- Upper-left flint shard -->
+  <polygon points="28.3,48.5 39.9,30.1 88.5,10.4 43.1,84.3" fill="#1d252d"/>
+  <!-- Lower-right flint shard -->
+  <polygon points="31.5,118.0 76.9,44.1 92.1,79.5 80.1,98.3" fill="#1d252d"/>
+  <!-- Struck amber-orange spark facet -->
+  <polygon points="81.7,36.9 90.9,22.4 99.7,46.5 93.7,65.8" fill="#f76725"/>
 </svg>
