@@ -15,7 +15,7 @@ pub enum InstallKind {
 }
 
 pub fn detect_install_kind() -> InstallKind {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = crate::updater::current_program() else {
         return InstallKind::UserWritable;
     };
     let Some(dir) = exe.parent() else {
@@ -77,7 +77,7 @@ pub fn set_autostart(enabled: bool) {
     let system_exists = Path::new(SYSTEM_AUTOSTART).exists();
 
     if enabled {
-        let exe = std::env::current_exe().unwrap_or_else(|_| user_bin_path());
+        let exe = crate::updater::current_program().unwrap_or_else(|_| user_bin_path());
         if let Some(parent) = user_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -186,7 +186,14 @@ pub fn run_user_install() -> Result<(), String> {
     }
 
     // Spawn installed binary detached so closing the terminal will not kill Flint.
-    let _ = Command::new(&target_bin)
+    let mut cmd = Command::new(&target_bin);
+    crate::apps::restore_child_env(&mut cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let _ = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

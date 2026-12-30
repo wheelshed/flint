@@ -14,7 +14,7 @@ pub fn save_original_xmodifiers(val: Option<String>) {
     let _ = ORIG_XMODIFIERS.set(val);
 }
 
-fn restore_child_env(cmd: &mut Command) {
+pub(crate) fn restore_child_env(cmd: &mut Command) {
     if let Some(orig) = ORIG_XMODIFIERS.get() {
         match orig {
             Some(val) => {
@@ -25,6 +25,16 @@ fn restore_child_env(cmd: &mut Command) {
             }
         }
     }
+}
+
+fn detach_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +64,7 @@ impl AppEntry {
 
         let mut cmd = Command::new(program);
         restore_child_env(&mut cmd);
+        detach_process_group(&mut cmd);
         let _ = cmd
             .args(args)
             .stdin(Stdio::null())
@@ -173,6 +184,7 @@ fn launch_in_terminal(program: &str, args: &[String]) {
         };
         let mut cmd = Command::new(&term);
         restore_child_env(&mut cmd);
+        detach_process_group(&mut cmd);
         let spawned = cmd
             .arg(flag)
             .arg(program)

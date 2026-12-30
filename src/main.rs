@@ -25,6 +25,19 @@ use updater::{CURRENT_VERSION, UpdateState, Updater};
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/flint-64.png");
 
+/// Panel geometry aligned with Switchblade (`design.blood`: 750×460, 56/44 bars, 12/7/19 spine)
+/// and Tinycast (`Theme.swift`: 750×475, 56 header, 0.18 top margin).
+const PANEL_W: f32 = 750.0;
+const PANEL_H: f32 = 460.0;
+const HEADER_H: f32 = 56.0;
+const FOOTER_H: f32 = 44.0;
+const INSET_OUTER: f32 = 12.0;
+const PAD_INNER: f32 = 7.0;
+const SPINE_X: f32 = INSET_OUTER + PAD_INNER; // 19px optical spine
+const ROW_SLOT_H: f32 = 38.0;
+const ROW_PILL_H: f32 = 36.0;
+const ROW_ICON_SIZE: f32 = 22.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Search,
@@ -149,6 +162,7 @@ struct Launcher {
     selected: usize,
     need_focus: bool,
     need_scroll: bool,
+    need_place: bool,
     was_focused: bool,
 }
 
@@ -211,6 +225,7 @@ impl Launcher {
             selected: 0,
             need_focus: true,
             need_scroll: false,
+            need_place: true,
             was_focused: false,
         };
         launcher.refilter();
@@ -224,7 +239,27 @@ impl Launcher {
         self.refilter();
         self.need_focus = true;
         self.need_scroll = true;
+        self.need_place = true;
         self.was_focused = false;
+    }
+
+    /// Places the launcher horizontally centered in the upper third of the active monitor's
+    /// work area (Switchblade `panel_placement.h`: `min(free_y * 0.40, work_h * 0.22)`,
+    /// Tinycast `Theme.swift`: `paletteTopMarginFraction = 0.18`).
+    fn place_window(&mut self, ui: &mut Ui<'_>) {
+        if !std::mem::take(&mut self.need_place) {
+            return;
+        }
+        let Some(monitor) = ui.window_monitor() else {
+            return;
+        };
+        let work = monitor.work_area;
+        let free_x = (work.w - PANEL_W).max(0.0);
+        let free_y = (work.h - PANEL_H).max(0.0);
+        let x = work.x + (free_x / 2.0).round();
+        let top_gap = (free_y * 0.40).min(work.h * 0.20).round();
+        let y = work.y + top_gap;
+        ui.set_window_position(x, y);
     }
 
     fn open_settings(&mut self) {
@@ -382,12 +417,9 @@ impl Launcher {
     }
 
     fn perform_restart(&mut self, app: &mut AppControl<'_>, start_hidden: bool) {
-        drop(self.tray.take());
-        drop(self.shortcuts.take());
-        drop(self.instance.take());
-        if updater::spawn_restarted(start_hidden).is_ok() {
-            app.quit();
-        }
+        // Schedule detached relaunch waiter after `cpui::run` exits cleanly (Winc `relaunch.rs`).
+        updater::request_relaunch(start_hidden);
+        app.quit();
     }
 
     fn ui_search(&mut self, ui: &mut Ui<'_>, p: &Palette) {
@@ -431,41 +463,53 @@ impl Launcher {
         let mut trigger_update = false;
         let mut trigger_restart = false;
 
-        // 1. Seamless Switchblade/Tinycast top search bar (exact icon+text axis with list rows)
-        ui.container(Style::row().w_fill().h(52).px(20).gap(10).items_center())
+        // 1. Seamless Switchblade/Tinycast top search bar (56px, exact 19px optical spine)
+        ui.container(
+            Style::row()
+                .w_fill()
+                .h(HEADER_H)
+                .px(SPINE_X)
+                .gap(10)
+                .items_center(),
+        )
+        .children(|ui| {
+            ui.container(
+                Style::row()
+                    .w(ROW_ICON_SIZE)
+                    .h(ROW_ICON_SIZE)
+                    .items_center()
+                    .justify_center(),
+            )
             .children(|ui| {
-                ui.container(Style::row().w(24).h(24).items_center().justify_center())
-                    .children(|ui| {
-                        ui.icon(IconName::Search).size(16).text_color(p.text_dim);
-                    });
-
-                let input = ui
-                    .text_input(&mut self.query)
-                    .placeholder("搜索应用…")
-                    .unframed()
-                    .large()
-                    .autofocus()
-                    .w_fill()
-                    .response();
-
-                if std::mem::take(&mut self.need_focus) {
-                    ui.focus(&input);
-                }
-                let mut query_changed = input.changed();
-                if let Some(cmd) = edit_cmd {
-                    query_changed |= apply_input_edit_cmd(ui, &input, &mut self.query, cmd);
-                }
-                if query_changed {
-                    self.refilter();
-                }
-
-                if !self.query.is_empty() {
-                    ui.text(format!("{}", self.results.len()))
-                        .text_size(12)
-                        .line_height(12)
-                        .text_color(p.text_dim);
-                }
+                ui.icon(IconName::Search).size(16).text_color(p.text_dim);
             });
+
+            let input = ui
+                .text_input(&mut self.query)
+                .placeholder("搜索应用…")
+                .unframed()
+                .large()
+                .autofocus()
+                .w_fill()
+                .response();
+
+            if std::mem::take(&mut self.need_focus) {
+                ui.focus(&input);
+            }
+            let mut query_changed = input.changed();
+            if let Some(cmd) = edit_cmd {
+                query_changed |= apply_input_edit_cmd(ui, &input, &mut self.query, cmd);
+            }
+            if query_changed {
+                self.refilter();
+            }
+
+            if !self.query.is_empty() {
+                ui.text(format!("{}", self.results.len()))
+                    .text_size(12)
+                    .text_color(p.text_dim);
+            }
+        });
 
         // 2. Results list (zero scrollbar + soft bottom/top fade mask like Switchblade/Tinycast)
         if self.results.is_empty() {
@@ -480,11 +524,11 @@ impl Launcher {
                 ui.text("无匹配应用").text_color(p.text_muted);
             });
         } else {
-            ui.container(Style::column().w_fill().h_fill().px(10))
+            ui.container(Style::column().w_fill().h_fill().px(INSET_OUTER))
                 .children(|ui| {
                     let list_resp = ui
                         .list(self.results.len())
-                        .row_height(40)
+                        .row_height(ROW_SLOT_H)
                         .scrollbar(Scrollbar::Never)
                         .fill()
                         .show(|ui, idx| {
@@ -497,16 +541,16 @@ impl Launcher {
 
                             let row_style = Style::row()
                                 .w_fill()
-                                .h(38)
-                                .px(10)
+                                .h(ROW_PILL_H)
+                                .px(PAD_INNER)
                                 .gap(10)
-                                .rounded(8)
+                                .rounded(10)
                                 .items_center()
                                 .justify_between()
                                 .bg(if is_selected { p.row_selected } else { p.bg });
 
                             let (_, resp) = ui
-                                .container(Style::row().w_fill().h(40).items_center())
+                                .container(Style::row().w_fill().h(ROW_SLOT_H).items_center())
                                 .children(|ui| {
                                     ui.container(row_style)
                                         .hover(|s| if is_selected { s } else { s.bg(p.row_hover) })
@@ -519,20 +563,21 @@ impl Launcher {
                                                     // Icon vertically dead-center; running dot anchored cleanly below
                                                     ui.container(
                                                         Style::row()
-                                                            .w(24)
-                                                            .h(38)
+                                                            .w(ROW_ICON_SIZE)
+                                                            .h(ROW_PILL_H)
                                                             .items_center()
                                                             .justify_center(),
                                                     )
                                                     .children(|ui| {
                                                         if let Some(bmp) = self.icons.get(&app.id) {
-                                                            ui.image(bmp).size(22, 22);
+                                                            ui.image(bmp)
+                                                                .size(ROW_ICON_SIZE, ROW_ICON_SIZE);
                                                         } else {
                                                             ui.container(
                                                                 Style::row()
-                                                                    .w(22)
-                                                                    .h(22)
-                                                                    .rounded(6)
+                                                                    .w(ROW_ICON_SIZE)
+                                                                    .h(ROW_ICON_SIZE)
+                                                                    .rounded(5)
                                                                     .items_center()
                                                                     .justify_center()
                                                                     .bg(badge_bg),
@@ -545,7 +590,6 @@ impl Launcher {
                                                                 } else {
                                                                     ui.text(app_initial(&app.name))
                                                                         .text_size(11)
-                                                                        .line_height(11)
                                                                         .font_semibold()
                                                                         .text_color(badge_fg);
                                                                 }
@@ -558,7 +602,7 @@ impl Launcher {
                                                                     .absolute()
                                                                     .left(0)
                                                                     .right(0)
-                                                                    .bottom(2)
+                                                                    .bottom(1)
                                                                     .justify_center(),
                                                             )
                                                             .children(|ui| {
@@ -574,7 +618,7 @@ impl Launcher {
                                                         }
                                                     });
 
-                                                    // Single-line: title + quiet inline subtitle on baseline
+                                                    // Single-line: title + quiet inline subtitle aligned on baseline
                                                     ui.container(
                                                         Style::row()
                                                             .gap(8)
@@ -583,10 +627,11 @@ impl Launcher {
                                                     )
                                                     .children(|ui| {
                                                         ui.text(&app.name)
+                                                            .text_size(14)
                                                             .font_medium()
                                                             .text_color(p.text);
                                                         ui.text(&app.subtitle)
-                                                            .text_sm()
+                                                            .text_size(12.5)
                                                             .text_color(p.text_dim)
                                                             .truncate();
                                                     });
@@ -631,7 +676,7 @@ impl Launcher {
                                 .left(0)
                                 .right(0)
                                 .bottom(0)
-                                .h(38)
+                                .h(34)
                                 .bg_gradient(
                                     Gradient::linear(180.0, p.bg.alpha(0.0), p.bg)
                                         .via(p.bg.alpha(0.8))
@@ -643,12 +688,12 @@ impl Launcher {
                 });
         }
 
-        // 3. Minimal floating footer on the same unified surface (Switchblade / Tinycast style)
+        // 3. Minimal floating footer on the same unified surface (44px, Switchblade FOOTER_H)
         ui.container(
             Style::row()
                 .w_fill()
-                .h(42)
-                .px(12)
+                .h(FOOTER_H)
+                .px(INSET_OUTER)
                 .bg(p.bg)
                 .items_center()
                 .justify_between(),
@@ -663,13 +708,10 @@ impl Launcher {
                     }
                 }
                 UpdateState::Downloading(_) => {
-                    ui.container(Style::row().h(26).px(8).gap(6).items_center())
+                    ui.container(Style::row().h(28).px(PAD_INNER).gap(6).items_center())
                         .children(|ui| {
                             ui.spinner().size(12);
-                            ui.text("正在更新…")
-                                .text_size(12)
-                                .line_height(12)
-                                .text_color(p.text_muted);
+                            ui.text("正在更新…").text_size(12).text_color(p.text_muted);
                         });
                 }
                 UpdateState::ReadyToRestart(ver) => {
@@ -679,7 +721,7 @@ impl Launcher {
                     }
                 }
                 _ => {
-                    ui.container(Style::row().h(26).px(8).items_center())
+                    ui.container(Style::row().h(28).px(PAD_INNER).items_center())
                         .children(|ui| {
                             ui.icon(IconName::Flame).size(14).text_color(p.text_dim);
                         });
@@ -741,24 +783,31 @@ impl Launcher {
         let mut reload_now = false;
         let mut quit_now = false;
 
-        // 1. Header (matches Search bar 52px height)
+        // 1. Header (matches Search bar 56px height & 12px outer inset)
         ui.container(
             Style::row()
                 .w_fill()
-                .h(52)
-                .px(12)
+                .h(HEADER_H)
+                .px(INSET_OUTER)
                 .items_center()
                 .justify_between(),
         )
         .children(|ui| {
             let (_, back_resp) = ui
-                .container(Style::row().h(28).px(8).gap(8).rounded(6).items_center())
+                .container(
+                    Style::row()
+                        .h(28)
+                        .px(PAD_INNER)
+                        .gap(8)
+                        .rounded(7)
+                        .items_center(),
+                )
                 .hover(|s| s.bg(p.pill_hover))
                 .children_with_response(|ui| {
                     ui.icon(IconName::ArrowLeft).size(15).text_color(p.text);
                     ui.text("设置")
+                        .text_size(14.5)
                         .font_semibold()
-                        .line_height(15)
                         .text_color(p.text);
                 });
             if back_resp.hovered() {
@@ -768,11 +817,10 @@ impl Launcher {
                 go_back = true;
             }
 
-            ui.container(Style::row().px(8).items_center())
+            ui.container(Style::row().px(PAD_INNER).items_center())
                 .children(|ui| {
                     ui.text(format!("v{CURRENT_VERSION}"))
                         .text_size(12)
-                        .line_height(12)
                         .text_color(p.text_dim);
                 });
         });
@@ -780,15 +828,14 @@ impl Launcher {
         // 2. Clean macOS/Tinycast Form sections (label left, control right, no scrollbar)
         ui.scroll()
             .scrollbar(Scrollbar::Never)
-            .style(Style::column().w_fill().h_fill().px(20).py(4).gap(14))
+            .style(Style::column().w_fill().h_fill().px(SPINE_X).py(2).gap(14))
             .children(|ui| {
                 // Section 1: 通用
                 ui.container(Style::column().w_fill().gap(6))
                     .children(|ui| {
                         ui.container(Style::row().px(4)).children(|ui| {
                             ui.text("通用")
-                                .text_size(11)
-                                .line_height(11)
+                                .text_size(11.5)
                                 .font_medium()
                                 .text_color(p.text_dim);
                         });
@@ -893,8 +940,7 @@ impl Launcher {
                     .children(|ui| {
                         ui.container(Style::row().px(4)).children(|ui| {
                             ui.text("更新与网络")
-                                .text_size(11)
-                                .line_height(11)
+                                .text_size(11.5)
                                 .font_medium()
                                 .text_color(p.text_dim);
                         });
@@ -1043,12 +1089,12 @@ impl Launcher {
                     });
             });
 
-        // 3. Same unified floating footer
+        // 3. Same unified floating footer (44px, Switchblade FOOTER_H)
         ui.container(
             Style::row()
                 .w_fill()
-                .h(42)
-                .px(12)
+                .h(FOOTER_H)
+                .px(INSET_OUTER)
                 .bg(p.bg)
                 .items_center()
                 .justify_between(),
@@ -1214,6 +1260,8 @@ impl App for Launcher {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.place_window(ui);
+
         let focused = ui.window_focused();
         if self.was_focused && !focused {
             self.was_focused = false;
@@ -1394,23 +1442,24 @@ fn inset_divider(ui: &mut Ui<'_>, p: &Palette) {
         .children(|_| {});
 }
 
+/// Keycap chip modeled after Switchblade (`design.blood`: 20px, 5.5r, UI sans 11.5px)
+/// and Tinycast (`KeyCapChip.swift`: proportional UI font, optical drop for `↵`).
 fn keycap(ui: &mut Ui<'_>, p: &Palette, key: &str) {
-    ui.container(
-        Style::row()
-            .h(20)
-            .px(6)
-            .rounded(5)
-            .items_center()
-            .justify_center()
-            .bg(p.kbd_bg)
-            .border(1, p.border),
-    )
-    .children(|ui| {
-        ui.text(key)
-            .mono()
-            .text_size(11)
-            .line_height(11)
-            .text_color(p.text_muted);
+    let single_glyph = key.chars().count() == 1;
+    let mut box_style = Style::row()
+        .h(20)
+        .rounded(5.5)
+        .items_center()
+        .justify_center()
+        .bg(p.kbd_bg)
+        .border(1, p.border);
+    if single_glyph {
+        box_style = box_style.w(20);
+    } else {
+        box_style = box_style.px(6);
+    }
+    ui.container(box_style).children(|ui| {
+        ui.text(key).text_size(11.5).text_color(p.text_muted);
     });
 }
 
@@ -1427,9 +1476,9 @@ fn footer_action(
         .container(
             Style::row()
                 .h(28)
-                .px(8)
+                .px(PAD_INNER)
                 .gap(6)
-                .rounded(6)
+                .rounded(7)
                 .items_center()
                 .justify_center(),
         )
@@ -1438,10 +1487,7 @@ fn footer_action(
             if let Some(ic) = icon {
                 ui.icon(ic).size(13).text_color(color);
             }
-            ui.text(label)
-                .text_size(12)
-                .line_height(12)
-                .text_color(color);
+            ui.text(label).text_size(12).text_color(color);
             if !keys.is_empty() {
                 ui.container(Style::row().gap(3).items_center())
                     .children(|ui| {
@@ -1467,7 +1513,7 @@ fn app_initial(name: &str) -> String {
 fn flint_themes() -> (Theme, Theme) {
     let mut light = Theme::light()
         .with_accent(Palette::LIGHT.accent)
-        .with_font_size(13.5);
+        .with_font_size(14.0);
     light.background = Palette::LIGHT.bg;
     light.surface = Color::hex(0xffffff);
     light.muted = Color::hex(0xe5e7ec);
@@ -1476,7 +1522,7 @@ fn flint_themes() -> (Theme, Theme) {
 
     let mut dark = Theme::dark()
         .with_accent(Color::hex(0x3b82f6))
-        .with_font_size(13.5);
+        .with_font_size(14.0);
     dark.background = Palette::DARK.bg;
     dark.surface = Color::hex(0x262932);
     dark.muted = Color::hex(0x111214);
@@ -1486,32 +1532,62 @@ fn flint_themes() -> (Theme, Theme) {
     (light, dark)
 }
 
+/// Font configuration aligned with Winc (`appearance.rs::font_set`):
+/// leave `fonts.ui` empty by default so `cpui-render` uses the full Linux fontconfig
+/// `sans-serif:lang=zh-cn` chain (identical to Winc on the same machine), and only override
+/// when the user explicitly sets `font` in `config.toml` or `FLINT_FONT`.
 fn flint_fonts(custom_font: &str) -> FontSet {
     let mut fonts = FontSet::default();
-    let custom = custom_font.trim();
-    if !custom.is_empty() {
-        fonts.ui.push(FontSpec::Name(custom.to_string()));
+    let env_font = std::env::var("FLINT_FONT").unwrap_or_default();
+    let chosen = if !env_font.trim().is_empty() {
+        env_font.trim()
+    } else {
+        custom_font.trim()
+    };
+    if !chosen.is_empty() {
+        for part in chosen.split(',') {
+            let name = part.trim();
+            if !name.is_empty() {
+                fonts.ui.push(FontSpec::Name(name.to_string()));
+            }
+        }
     }
-    for name in [
-        "Source Han Sans CN",
-        "Noto Sans CJK SC",
-        "PingFang SC",
-        "Microsoft YaHei UI",
-        "WenQuanYi Micro Hei",
-    ] {
-        fonts.ui.push(FontSpec::Name(name.into()));
-    }
-    for name in [
-        "Maple Mono NF CN",
-        "Sarasa Mono SC",
-        "JetBrains Mono",
-        "SF Mono",
-        "DejaVu Sans Mono",
-    ] {
-        fonts.mono.push(FontSpec::Name(name.into()));
-    }
-    fonts.cjk_language = Some("zh-CN".into());
+    fonts.cjk_language = (!cfg!(test)).then(|| "zh-cn".to_string());
     fonts
+}
+
+fn print_font_diagnostics(config: &AppConfig) {
+    println!("flint {CURRENT_VERSION} font diagnostics");
+    println!(
+        "  config.font: {}",
+        if config.font.trim().is_empty() {
+            "(default -> fontconfig / system)"
+        } else {
+            config.font.trim()
+        }
+    );
+    #[cfg(target_os = "linux")]
+    {
+        for pattern in [
+            "sans-serif",
+            "sans-serif:lang=zh-cn",
+            "Source Han Sans CN",
+            "PingFang SC",
+        ] {
+            let out = std::process::Command::new("fc-match")
+                .args(["-f", "%{family} | %{style} | %{file}\n", pattern])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    println!(
+                        "  fc-match {pattern}: {}",
+                        String::from_utf8_lossy(&o.stdout).trim()
+                    );
+                }
+                _ => println!("  fc-match {pattern}: (unavailable)"),
+            }
+        }
+    }
 }
 
 fn app_icon() -> Option<Bitmap> {
@@ -1522,7 +1598,7 @@ fn window_options(start_hidden: bool, config: &AppConfig) -> Options {
     let (light, dark) = flint_themes();
     let mut opts = Options::new("Flint")
         .app_id(APP_ID)
-        .size(680, 440)
+        .size(PANEL_W, PANEL_H)
         .centered()
         .decorations(false)
         .always_on_top(true)
@@ -1555,6 +1631,11 @@ fn main() -> Result<(), cpui::Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("flint {CURRENT_VERSION}");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--fonts") {
+        let config = AppConfig::load();
+        print_font_diagnostics(&config);
         return Ok(());
     }
     if args.iter().any(|a| a == "--install") {
@@ -1590,7 +1671,9 @@ fn main() -> Result<(), cpui::Error> {
         }
     };
 
-    cpui::run(opts, Launcher::new(instance, shortcuts, config))
+    let res = cpui::run(opts, Launcher::new(instance, shortcuts, config));
+    updater::relaunch_after_exit();
+    res
 }
 
 #[cfg(test)]
@@ -1653,10 +1736,11 @@ mod tests {
             selected: 0,
             need_focus: true,
             need_scroll: false,
+            need_place: false,
             was_focused: false,
         };
 
-        let mut target = Offscreen::new(680.0, 440.0, 1.0).expect("offscreen");
+        let mut target = Offscreen::new(PANEL_W, PANEL_H, 1.0).expect("offscreen");
         let (light, dark) = flint_themes();
         let mut ctx = Context::new(dark);
         ctx.set_themes(light, dark);
@@ -1708,10 +1792,11 @@ mod tests {
             selected: 0,
             need_focus: true,
             need_scroll: false,
+            need_place: false,
             was_focused: false,
         };
 
-        let mut target = Offscreen::new(680.0, 440.0, 1.0).expect("offscreen");
+        let mut target = Offscreen::new(PANEL_W, PANEL_H, 1.0).expect("offscreen");
         let (light, dark) = flint_themes();
         let mut ctx = Context::new(dark);
         ctx.set_themes(light, dark);

@@ -1,12 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use cpui::Waker;
 
 use crate::install::InstallKind;
 use crate::proxy::{self, ProxyConfig};
+
+/// Pending relaunch mode after `cpui::run` exits:
+/// `0` = none, `1` = relaunch visible, `2` = relaunch `--hidden`.
+static RELAUNCH_MODE: AtomicU8 = AtomicU8::new(0);
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_URL: &str = "https://github.com/wheelshed/flint/releases/latest";
@@ -183,7 +188,7 @@ fn download_and_replace_tarball(
         .tarball_url
         .as_deref()
         .ok_or_else(|| "缺少 tar.gz 安装包".to_string())?;
-    let current_exe = std::env::current_exe().map_err(|_| "无法定位当前程序路径".to_string())?;
+    let current_exe = current_program().map_err(|_| "无法定位当前程序路径".to_string())?;
     let exe_dir = current_exe
         .parent()
         .ok_or_else(|| "无效的程序目录".to_string())?;
@@ -341,9 +346,69 @@ fn parse_semver(s: &str) -> (u64, u64, u64) {
     )
 }
 
-pub fn spawn_restarted(start_hidden: bool) -> std::io::Result<()> {
-    let exe: PathBuf = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
+/// Returns the path to the current executable, stripping Linux's ` (deleted)` suffix
+/// when the binary on disk has been atomically replaced (matching Winc's `current_program`).
+pub fn current_program() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            let path = Path::new(std::ffi::OsStr::from_bytes(path));
+            if !exe.exists() && path.exists() {
+                return Ok(path.to_path_buf());
+            }
+        }
+    }
+    Ok(exe)
+}
+
+/// Schedules a clean relaunch once the event loop exits (matching Winc's `relaunch.rs`).
+pub fn request_relaunch(start_hidden: bool) {
+    RELAUNCH_MODE.store(if start_hidden { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Spawns a detached waiter after `cpui::run` returns so the old process releases
+/// `SingleInstance`, `Tray`, and X11 grabs completely before the new binary starts.
+pub fn relaunch_after_exit() {
+    let mode = RELAUNCH_MODE.swap(0, Ordering::Relaxed);
+    if mode == 0 {
+        return;
+    }
+    let start_hidden = mode == 2;
+    if let Err(err) = spawn_relaunch_waiter(start_hidden) {
+        eprintln!("[flint] 无法重启: {err}");
+    }
+}
+
+#[cfg(unix)]
+fn spawn_relaunch_waiter(start_hidden: bool) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let program = current_program()?;
+    let script = if start_hidden {
+        r#"while kill -0 "$1" 2>/dev/null; do sleep 0.15; done; exec "$2" --hidden"#
+    } else {
+        r#"while kill -0 "$1" 2>/dev/null; do sleep 0.15; done; exec "$2""#
+    };
+
+    let mut cmd = Command::new("/bin/sh");
+    crate::apps::restore_child_env(&mut cmd);
+    cmd.args(["-c", script, "sh"])
+        .arg(std::process::id().to_string())
+        .arg(program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn spawn_relaunch_waiter(start_hidden: bool) -> std::io::Result<()> {
+    let program = current_program()?;
+    let mut cmd = Command::new(program);
     if start_hidden {
         cmd.arg("--hidden");
     }
