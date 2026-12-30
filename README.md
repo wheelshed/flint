@@ -25,12 +25,10 @@
 ### 用户目录安装（推荐，免 sudo，支持应用内更新）
 
 ```bash
-pkill -x flint 2>/dev/null || true
-curl -fsSL https://github.com/wheelshed/flint/releases/latest/download/flint-linux-x86_64.tar.gz \
-  | tar -xz -C /tmp flint && /tmp/flint --install && rm -f /tmp/flint
+curl -fsSL https://raw.githubusercontent.com/wheelshed/flint/main/install.sh | sh
 ```
 
-卸载：
+也可通过 `FLINT_VERSION=v0.11.0` 安装指定版本。卸载：
 
 ```bash
 ~/.local/bin/flint --uninstall
