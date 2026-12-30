@@ -545,8 +545,10 @@ impl Launcher {
                         Utf32Str::new(&app.name_key, &mut utf32_buf),
                         &mut self.matcher,
                     ) {
-                        let prefix = if app.name.to_lowercase().starts_with(&q_lower)
-                            || app.name_key.to_lowercase().starts_with(&q_lower)
+                        let prefix = if app
+                            .name_key
+                            .split_whitespace()
+                            .any(|tok| tok.to_lowercase().starts_with(&q_lower))
                         {
                             PREFIX_BONUS
                         } else {
@@ -576,6 +578,17 @@ impl Launcher {
                             Utf32Str::new(&app.sub_key, &mut utf32_buf),
                             &mut self.matcher,
                         ) {
+                            best = Some(s);
+                        }
+                    }
+
+                    // Multi-token fallback across name + command + subtitle (e.g. "wechat 通讯").
+                    if best.is_none() && q.contains(char::is_whitespace) {
+                        let combined = format!("{} {} {}", app.name_key, app.cmd_key, app.sub_key);
+                        utf32_buf.clear();
+                        if let Some(s) = pattern
+                            .score(Utf32Str::new(&combined, &mut utf32_buf), &mut self.matcher)
+                        {
                             best = Some(s);
                         }
                     }
@@ -2608,6 +2621,11 @@ mod tests {
         app.query = "chrome".into();
         app.refilter();
         assert_eq!(app.results.first().copied(), Some(0));
+
+        // Multi-token cross-field query ("wechat 通讯") still matches.
+        app.query = "wechat 通讯".into();
+        app.refilter();
+        assert_eq!(app.results, vec![1]);
     }
 
     #[test]

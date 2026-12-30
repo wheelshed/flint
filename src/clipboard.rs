@@ -459,7 +459,16 @@ fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    fs::write(path, bytes)?;
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

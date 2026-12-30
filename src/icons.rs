@@ -321,7 +321,11 @@ fn decode_png_scaled(bytes: &[u8], max_size: u32) -> Option<Bitmap> {
         return Bitmap::from_png(bytes).ok();
     }
 
-    let src = resvg::tiny_skia::Pixmap::decode_png(bytes).ok()?;
+    let Ok(src) = resvg::tiny_skia::Pixmap::decode_png(bytes) else {
+        return (w <= 512 && h <= 512)
+            .then(|| Bitmap::from_png(bytes).ok())
+            .flatten();
+    };
     let scale = (max_size as f32 / w as f32).min(max_size as f32 / h as f32);
     let tw = ((w as f32 * scale).round() as u32).clamp(1, max_size);
     let th = ((h as f32 * scale).round() as u32).clamp(1, max_size);

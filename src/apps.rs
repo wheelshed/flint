@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
@@ -86,6 +86,9 @@ pub fn load_apps() -> Vec<AppEntry> {
     let locales = vec!["zh_CN".to_string(), "zh".to_string(), "en".to_string()];
     let entries = freedesktop_desktop_entry::desktop_entries(&locales);
     let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let current_exe_canon = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok());
 
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
@@ -121,6 +124,20 @@ pub fn load_apps() -> Vec<AppEntry> {
             continue;
         };
 
+        let startup_wm_class = entry
+            .startup_wm_class()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if is_self_desktop_entry(
+            entry.id(),
+            startup_wm_class.as_deref(),
+            bin,
+            current_exe_canon.as_deref(),
+        ) {
+            continue;
+        }
+
         let bin_name = Path::new(bin)
             .file_name()
             .and_then(|s| s.to_str())
@@ -149,11 +166,6 @@ pub fn load_apps() -> Vec<AppEntry> {
 
         let icon_name = entry
             .icon()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let startup_wm_class = entry
-            .startup_wm_class()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
@@ -206,19 +218,60 @@ fn desktop_should_show(
     !has_only
 }
 
-fn executable_exists(try_exec: &str) -> bool {
-    let trimmed = try_exec.trim();
-    if trimmed.is_empty() {
+/// Excludes Flint's own `.desktop` entry from the launcher list while keeping
+/// `flint.desktop` visible in the system application menu (`NoDisplay=false`),
+/// matching Ulauncher's `app_mode.py` self-exclusion pattern.
+fn is_self_desktop_entry(
+    desktop_id: &str,
+    startup_wm_class: Option<&str>,
+    exec_bin: &str,
+    current_exe_canon: Option<&Path>,
+) -> bool {
+    let app_id = crate::install::APP_ID;
+    if desktop_id.eq_ignore_ascii_case(app_id) {
         return true;
+    }
+    if startup_wm_class.is_some_and(|cls| cls.trim().eq_ignore_ascii_case(app_id)) {
+        return true;
+    }
+    if let Some(self_exe) = current_exe_canon {
+        let bin_path = Path::new(exec_bin);
+        let candidate = if bin_path.is_absolute() {
+            Some(bin_path.to_path_buf())
+        } else if exec_bin.eq_ignore_ascii_case("flint")
+            || self_exe.file_name().is_some_and(|f| f == exec_bin)
+        {
+            resolve_executable_path(exec_bin)
+        } else {
+            None
+        };
+        if let Some(path) = candidate
+            && let Ok(canon) = std::fs::canonicalize(path)
+            && canon == self_exe
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn executable_exists(try_exec: &str) -> bool {
+    try_exec.trim().is_empty() || resolve_executable_path(try_exec).is_some()
+}
+
+fn resolve_executable_path(cmd: &str) -> Option<PathBuf> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
-        return is_executable_file(path);
+        return is_executable_file(path).then(|| path.to_path_buf());
     }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| is_executable_file(&dir.join(trimmed)))
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(trimmed))
+        .find(|candidate| is_executable_file(candidate))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -303,6 +356,50 @@ mod tests {
             Some(&["GNOME"]),
             Some(&["KDE"]),
             "GNOME:KDE"
+        ));
+    }
+
+    #[test]
+    fn excludes_self_desktop_entry() {
+        let self_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+
+        // Standard installed desktop ID
+        assert!(is_self_desktop_entry(
+            crate::install::APP_ID,
+            None,
+            "/usr/bin/flint",
+            None
+        ));
+        // Custom desktop filename with Flint's StartupWMClass
+        assert!(is_self_desktop_entry(
+            "flint",
+            Some(crate::install::APP_ID),
+            "/usr/local/bin/flint",
+            None
+        ));
+        // Custom desktop entry pointing directly to the running binary
+        if let Some(exe) = self_exe.as_deref() {
+            assert!(is_self_desktop_entry(
+                "custom-launcher",
+                None,
+                &exe.to_string_lossy(),
+                Some(exe)
+            ));
+        }
+        // Unrelated apps remain visible
+        assert!(!is_self_desktop_entry(
+            "org.mozilla.firefox",
+            Some("firefox"),
+            "/usr/bin/firefox",
+            self_exe.as_deref()
+        ));
+        assert!(!is_self_desktop_entry(
+            "flint-notes",
+            Some("flint-notes"),
+            "/usr/bin/flint-notes",
+            self_exe.as_deref()
         ));
     }
 }
