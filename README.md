@@ -1,44 +1,69 @@
-# Flint
+<div align="center">
+  <img src="assets/flint.svg" width="72" height="72" alt="Flint logo" />
+  <h1>Flint</h1>
+  <p>面向无 GPU Linux X11 桌面的轻量应用启动器，基于 <a href="https://github.com/DEEIX-AI/cpui">cpui</a> 纯 CPU 渲染，预编译包兼容 <code>glibc 2.28+</code>。</p>
+  <p>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/search-dark.png" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/search-light.png" />
+      <img src="assets/search-dark.png" width="680" alt="Flint search" />
+    </picture>
+  </p>
+</div>
 
-极简纯 CPU 渲染键盘启动器（基于 [`cpui`](https://github.com/DEEIX-AI/cpui)），专为无 GPU 的 Linux X11 云桌面设计，预编译产物兼容 `glibc 2.28+`（RHEL 8 / CentOS 8 / NewStartOS / Debian 10 等）。
+## 做了什么
 
-## 功能
-- **`.desktop` 应用扫描 + 真实图标**：自动扫描系统与用户 `.desktop` 入口，后台异步加载真实 PNG/SVG 应用图标（无图标时优雅回退到柔和首字徽章）。
-- **模糊搜索 + 拼音首字母 + 常用置顶**：支持应用名、全拼、拼音首字母、命令名匹配；使用频次与时间保存在 `~/.local/share/flint/history.json`。
-- **X11 智能窗口切换**：已打开的应用名称旁显示绿点标识，回车直接把原窗口切到前台（不重复新开）；按 `Shift+Enter` 强制新开窗口。
-- **右下角系统托盘**：点击切换显隐，右键快捷打开设置、刷新应用、检查更新或退出。
-- **设置页（`Ctrl+,`）**：
-  - **外观**：支持 `跟随系统` / `浅色` / `深色` 即时切换。
-  - **全局快捷键**：预设一键切换或自定义组合键，免重启实时生效并检测冲突。
-  - **开机自启**：一键开关（遵循 XDG Autostart 规范，无需 `sudo`）。
-  - **内置更新 + 系统代理**：自动识别环境变量、`gsettings` / `kioslaverc` 系统代理或自定义代理；用户态安装支持 **手动确认**（默认）与 **自动更新**，RPM 安装支持点击拉起 `pkexec dnf` 授权升级。
+- 扫描 `.desktop` 应用与图标，支持名称、命令、全拼及拼音首字母模糊匹配，按使用频率排序。
+- 回车优先切回 X11 上已打开的窗口，避免重复启动；`Shift+Enter` 强制新开实例。
+- 常驻系统托盘，单实例运行，支持修改全局快捷键、浅/深色主题与 XDG 开机自启。
+- 内置 GitHub Releases 更新检查与升级，自动读取环境或桌面系统代理（`gsettings` / `kioslaverc`）。
 
-## 安装 / 覆盖升级（二选一）
+## 安装
 
-### 方式 A：用户态一键安装（推荐：免 sudo + 图标/自启 + 支持全自动免密更新）
+### 用户目录安装（推荐，免 sudo，支持应用内静默更新）
+
 ```bash
 pkill -x flint 2>/dev/null || true
 curl -fsSL https://github.com/wheelshed/flint/releases/latest/download/flint-linux-x86_64.tar.gz \
   | tar -xz -C /tmp flint && /tmp/flint --install && rm -f /tmp/flint
 ```
-卸载运行 `~/.local/bin/flint --uninstall`。
 
-### 方式 B：RPM 安装（系统级 `dnf` 管理）
+卸载：
+
+```bash
+~/.local/bin/flint --uninstall
+```
+
+### RPM 安装
+
 ```bash
 curl -fsSL -o /tmp/flint.rpm \
-  https://github.com/wheelshed/flint/releases/latest/download/flint-linux-x86_64.rpm && \
-sudo dnf install -y /tmp/flint.rpm && rm -f /tmp/flint.rpm
+  https://github.com/wheelshed/flint/releases/latest/download/flint-linux-x86_64.rpm \
+  && sudo dnf install -y /tmp/flint.rpm && rm -f /tmp/flint.rpm
 ```
 
 ## 快捷键
-- `Alt+Space`：全局唤起 / 隐藏（可在设置中修改）
-- `↑` / `↓` 或 `Ctrl+K` / `Ctrl+J` / `Ctrl+P` / `Ctrl+N`：上下选择
-- `Enter` / 单击：打开或切换至已开窗口（`Shift+Enter` 强制新开）
-- `Ctrl+Backspace` / `Alt+Backspace` / `Ctrl+W`：删除前一个词
-- `Ctrl+Delete`：删除后一个词
-- `Ctrl+U`：清空至光标
-- `Ctrl+L`：全选搜索框
-- `Ctrl+,`：打开 / 关闭设置
-- `Esc`：清空搜索 / 返回 / 隐藏
-- `Ctrl+R`：刷新应用列表与图标
-- `Ctrl+Q`：退出
+
+| 按键 | 作用 |
+| --- | --- |
+| `Alt+Space` | 唤起 / 隐藏窗口（可在设置中修改） |
+| `↑` / `↓`、`Ctrl+P` / `Ctrl+N`、`Ctrl+K` / `Ctrl+J` | 上下选择 |
+| `Enter` / `Shift+Enter` | 打开或切回已开窗口 / 强制新开 |
+| `Ctrl+Backspace`、`Alt+Backspace`、`Ctrl+W` | 删除前一个词 |
+| `Ctrl+Delete` / `Ctrl+U` / `Ctrl+L` | 删除后一个词 / 清空至行首 / 全选 |
+| `Ctrl+,` | 打开或关闭设置 |
+| `Ctrl+R` | 重新扫描应用与图标 |
+| `Esc` | 清空输入、返回或隐藏 |
+| `Ctrl+Q` | 退出 |
+
+## 设置
+
+按 `Ctrl+,` 或点击右下角入口进入设置，可调整快捷键、主题、开机自启、更新策略与代理：
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/settings-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/settings-light.png" />
+    <img src="assets/settings-dark.png" width="680" alt="Flint settings" />
+  </picture>
+</div>
