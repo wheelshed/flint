@@ -8,8 +8,8 @@ mod updater;
 mod x11_windows;
 
 use cpui::{
-    App, AppControl, Bitmap, Color, CursorIcon, IconName, Key, Options, Shortcut, Style, Theme, Ui,
-    Window,
+    App, AppControl, Bitmap, Color, CursorIcon, FontSet, FontSpec, IconName, Key, Options,
+    Shortcut, Style, Theme, Ui, Window,
 };
 use cpui_desktop::{
     Acquired, Event, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
@@ -51,6 +51,7 @@ struct Palette {
     surface: Color,
     footer: Color,
     footer_hover: Color,
+    kbd_bg: Color,
     row_hover: Color,
     row_selected: Color,
     border: Color,
@@ -69,6 +70,7 @@ impl Palette {
         surface: Color::hex(0x1a1c22),
         footer: Color::hex(0x111216),
         footer_hover: Color::hex(0x232630),
+        kbd_bg: Color::hex(0x1c1f27),
         row_hover: Color::hex(0x1c1f27),
         row_selected: Color::hex(0x252833),
         border: Color::hex(0x252832),
@@ -92,6 +94,7 @@ impl Palette {
         surface: Color::hex(0xf3f4f7),
         footer: Color::hex(0xf5f6f9),
         footer_hover: Color::hex(0xe6e9f0),
+        kbd_bg: Color::hex(0xebedf2),
         row_hover: Color::hex(0xf1f3f7),
         row_selected: Color::hex(0xe8eef8),
         border: Color::hex(0xe2e5ec),
@@ -432,8 +435,8 @@ impl Launcher {
         let mut trigger_update = false;
         let mut trigger_restart = false;
 
-        // 1. Clean uncluttered search bar (Switchblade / Vicinae style)
-        ui.container(Style::row().w_fill().px(18).py(13).gap(10).items_center())
+        // 1. Clean uncluttered search bar (fixed 54px height, matched with Settings header)
+        ui.container(Style::row().w_fill().h(54).px(18).gap(10).items_center())
             .children(|ui| {
                 let input = ui
                     .text_input(&mut self.query)
@@ -502,69 +505,85 @@ impl Launcher {
                                     .bg(if is_selected { p.row_selected } else { p.bg });
 
                                 let (_, resp) = ui
-                                    .container(row_style)
-                                    .hover(|s| if is_selected { s } else { s.bg(p.row_hover) })
-                                    .children_with_response(|ui| {
-                                        ui.container(Style::row().gap(10).items_center().w_fill())
-                                            .children(|ui| {
-                                                // 24x24 real app icon or softly tinted fallback badge
-                                                if let Some(bmp) = self.icons.get(&app.id) {
-                                                    ui.image(bmp).size(24, 24);
-                                                } else {
-                                                    ui.container(
-                                                        Style::row()
-                                                            .w(24)
-                                                            .h(24)
-                                                            .rounded(6)
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .bg(badge_bg),
-                                                    )
-                                                    .children(|ui| {
-                                                        if app.terminal {
-                                                            ui.icon(IconName::Terminal)
-                                                                .size(13)
-                                                                .text_color(badge_fg);
-                                                        } else {
-                                                            ui.text(app_initial(&app.name))
-                                                                .text_sm()
-                                                                .font_semibold()
-                                                                .text_color(badge_fg);
-                                                        }
-                                                    });
-                                                }
-
-                                                // Single-line: title + inline muted subtitle
+                                    .container(Style::row().w_fill().h(40).items_center())
+                                    .children(|ui| {
+                                        ui.container(row_style)
+                                            .hover(
+                                                |s| {
+                                                    if is_selected { s } else { s.bg(p.row_hover) }
+                                                },
+                                            )
+                                            .children_with_response(|ui| {
                                                 ui.container(
-                                                    Style::row().gap(8).items_center().w_fill(),
+                                                    Style::row().gap(10).items_center().w_fill(),
                                                 )
                                                 .children(|ui| {
-                                                    ui.text(&app.name)
-                                                        .font_medium()
-                                                        .text_color(p.text);
-                                                    ui.text(&app.subtitle)
-                                                        .text_sm()
-                                                        .text_color(p.text_muted)
-                                                        .truncate();
-                                                });
-                                            });
+                                                    // 24x24 real app icon or softly tinted fallback badge
+                                                    if let Some(bmp) = self.icons.get(&app.id) {
+                                                        ui.image(bmp).size(24, 24);
+                                                    } else {
+                                                        ui.container(
+                                                            Style::row()
+                                                                .w(24)
+                                                                .h(24)
+                                                                .rounded(6)
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .bg(badge_bg),
+                                                        )
+                                                        .children(|ui| {
+                                                            if app.terminal {
+                                                                ui.icon(IconName::Terminal)
+                                                                    .size(13)
+                                                                    .text_color(badge_fg);
+                                                            } else {
+                                                                ui.text(app_initial(&app.name))
+                                                                    .text_size(12)
+                                                                    .line_height(12)
+                                                                    .font_semibold()
+                                                                    .text_color(badge_fg);
+                                                            }
+                                                        });
+                                                    }
 
-                                        if is_running {
-                                            ui.container(Style::row().gap(5).items_center())
-                                                .children(|ui| {
+                                                    // Single-line: title + inline muted subtitle on shared baseline
                                                     ui.container(
                                                         Style::row()
-                                                            .w(6)
-                                                            .h(6)
-                                                            .rounded(3)
-                                                            .bg(p.success),
+                                                            .gap(8)
+                                                            .items_baseline()
+                                                            .w_fill(),
                                                     )
-                                                    .children(|_| {});
-                                                    ui.text("运行中")
-                                                        .text_sm()
-                                                        .text_color(p.text_muted);
+                                                    .children(|ui| {
+                                                        ui.text(&app.name)
+                                                            .font_medium()
+                                                            .text_color(p.text);
+                                                        ui.text(&app.subtitle)
+                                                            .text_sm()
+                                                            .text_color(p.text_muted)
+                                                            .truncate();
+                                                    });
                                                 });
-                                        }
+
+                                                if is_running {
+                                                    ui.container(
+                                                        Style::row().gap(5).items_center(),
+                                                    )
+                                                    .children(|ui| {
+                                                        ui.container(
+                                                            Style::row()
+                                                                .w(6)
+                                                                .h(6)
+                                                                .rounded(3)
+                                                                .bg(p.success),
+                                                        )
+                                                        .children(|_| {});
+                                                        ui.text("运行中")
+                                                            .text_size(12)
+                                                            .line_height(12)
+                                                            .text_color(p.text_muted);
+                                                    });
+                                                }
+                                            })
                                     });
 
                                 if resp.hovered() {
@@ -583,12 +602,12 @@ impl Launcher {
 
         ui.separator();
 
-        // 3. Unified clickable Footer Action Bar (Raycast / Vicinae pattern)
+        // 3. Unified clickable Footer Action Bar (fixed 40px height, pixel-centered items)
         ui.container(
             Style::row()
                 .w_fill()
+                .h(40)
                 .px(10)
-                .py(6)
                 .bg(p.footer)
                 .items_center()
                 .justify_between(),
@@ -688,35 +707,40 @@ impl Launcher {
         let mut reload_now = false;
         let mut quit_now = false;
 
-        // 1. Header
+        // 1. Header (same 54px height as Search bar so the divider stays stationary)
         ui.container(
             Style::row()
                 .w_fill()
-                .px(14)
-                .py(11)
+                .h(54)
+                .px(10)
                 .items_center()
                 .justify_between(),
         )
         .children(|ui| {
-            ui.container(Style::row().gap(8).items_center())
-                .children(|ui| {
-                    if ui
-                        .button("")
-                        .icon(IconName::ArrowLeft)
-                        .icon_only()
-                        .ghost()
-                        .small()
-                        .tooltip("返回  Esc")
-                        .clicked()
-                    {
-                        go_back = true;
-                    }
-                    ui.text("设置").font_semibold().text_color(p.text);
+            let (_, back_resp) = ui
+                .container(Style::row().h(30).px(8).gap(8).rounded(6).items_center())
+                .hover(|s| s.bg(p.footer_hover))
+                .children_with_response(|ui| {
+                    ui.icon(IconName::ArrowLeft).size(15).text_color(p.text);
+                    ui.text("设置")
+                        .font_semibold()
+                        .line_height(15)
+                        .text_color(p.text);
                 });
+            if back_resp.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if back_resp.clicked() {
+                go_back = true;
+            }
 
-            ui.text(format!("v{CURRENT_VERSION}"))
-                .text_sm()
-                .text_color(p.text_muted);
+            ui.container(Style::row().px(8).items_center())
+                .children(|ui| {
+                    ui.text(format!("v{CURRENT_VERSION}"))
+                        .text_size(12)
+                        .line_height(12)
+                        .text_color(p.text_muted);
+                });
         });
 
         ui.separator();
@@ -799,7 +823,7 @@ impl Launcher {
 
                             ui.container(Style::row().gap(8).items_center())
                                 .children(|ui| {
-                                    ui.kbd(format_hotkey(&self.config.hotkey));
+                                    keycap(ui, p, &format_hotkey(&self.config.hotkey));
                                     match self.hotkey_status {
                                         HotkeyStatus::Active => {
                                             ui.badge("已生效").success();
@@ -1012,12 +1036,12 @@ impl Launcher {
 
         ui.separator();
 
-        // 3. Unified clickable Settings Footer
+        // 3. Unified clickable Settings Footer (same 40px height as Search footer)
         ui.container(
             Style::row()
                 .w_fill()
+                .h(40)
                 .px(10)
-                .py(6)
                 .bg(p.footer)
                 .items_center()
                 .justify_between(),
@@ -1369,6 +1393,26 @@ fn next_word_boundary(text: &str, pos: usize) -> usize {
     text.len()
 }
 
+fn keycap(ui: &mut Ui<'_>, p: &Palette, key: &str) {
+    ui.container(
+        Style::row()
+            .h(20)
+            .px(6)
+            .rounded(4)
+            .items_center()
+            .justify_center()
+            .bg(p.kbd_bg)
+            .border(1, p.border),
+    )
+    .children(|ui| {
+        ui.text(key)
+            .mono()
+            .text_size(11)
+            .line_height(11)
+            .text_color(p.text_muted);
+    });
+}
+
 fn footer_action(
     ui: &mut Ui<'_>,
     p: &Palette,
@@ -1379,15 +1423,26 @@ fn footer_action(
 ) -> bool {
     let color = text_color.unwrap_or(p.text_muted);
     let (_, resp) = ui
-        .container(Style::row().px(8).py(4).gap(6).rounded(6).items_center())
+        .container(
+            Style::row()
+                .h(28)
+                .px(8)
+                .gap(6)
+                .rounded(6)
+                .items_center()
+                .justify_center(),
+        )
         .hover(|s| s.bg(p.footer_hover))
         .children_with_response(|ui| {
             if let Some(ic) = icon {
                 ui.icon(ic).size(13).text_color(color);
             }
-            ui.text(label).text_sm().text_color(color);
+            ui.text(label)
+                .text_size(12)
+                .line_height(12)
+                .text_color(color);
             if let Some(key) = kbd {
-                ui.kbd(key);
+                keycap(ui, p, key);
             }
         });
     if resp.hovered() {
@@ -1411,28 +1466,62 @@ fn format_hotkey(raw: &str) -> String {
 
 fn flint_themes() -> (Theme, Theme) {
     (
-        Theme::light().with_accent(Palette::LIGHT.accent),
-        Theme::dark().with_accent(Palette::DARK.accent),
+        Theme::light()
+            .with_accent(Palette::LIGHT.accent)
+            .with_font_size(13.5),
+        Theme::dark()
+            .with_accent(Palette::DARK.accent)
+            .with_font_size(13.5),
     )
+}
+
+fn flint_fonts(custom_font: &str) -> FontSet {
+    let mut fonts = FontSet::default();
+    let custom = custom_font.trim();
+    if !custom.is_empty() {
+        fonts.ui.push(FontSpec::Name(custom.to_string()));
+    }
+    for name in [
+        "Source Han Sans CN",
+        "Noto Sans CJK SC",
+        "PingFang SC",
+        "Microsoft YaHei UI",
+        "WenQuanYi Micro Hei",
+    ] {
+        fonts.ui.push(FontSpec::Name(name.into()));
+    }
+    for name in [
+        "Maple Mono NF CN",
+        "Sarasa Mono SC",
+        "JetBrains Mono",
+        "SF Mono",
+        "DejaVu Sans Mono",
+    ] {
+        fonts.mono.push(FontSpec::Name(name.into()));
+    }
+    fonts.cjk_language = Some("zh-CN".into());
+    fonts
 }
 
 fn app_icon() -> Option<Bitmap> {
     Bitmap::from_png(ICON_PNG).ok()
 }
 
-fn window_options(start_hidden: bool, theme_mode: ThemeMode) -> Options {
+/// 54px search + 1px sep + 12px list pad + 9*40px rows + 1px sep + 40px footer + 2px border = 470px.
+fn window_options(start_hidden: bool, config: &AppConfig) -> Options {
     let (light, dark) = flint_themes();
     let mut opts = Options::new("Flint")
         .app_id(APP_ID)
-        .size(680, 460)
+        .size(680, 470)
         .centered()
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
         .visible(!start_hidden)
-        .appearance(theme_mode.into())
-        .themes(light, dark);
+        .appearance(config.theme.into())
+        .themes(light, dark)
+        .fonts(flint_fonts(&config.font));
     if let Some(icon) = app_icon() {
         opts = opts.icon(icon);
     }
@@ -1484,7 +1573,7 @@ fn main() -> Result<(), cpui::Error> {
     };
 
     let config = AppConfig::load();
-    let theme_mode = config.theme;
+    let opts = window_options(start_hidden, &config);
     let shortcuts = match GlobalShortcuts::new(APP_ID) {
         Ok(gs) => Some(gs),
         Err(err) => {
@@ -1493,10 +1582,7 @@ fn main() -> Result<(), cpui::Error> {
         }
     };
 
-    cpui::run(
-        window_options(start_hidden, theme_mode),
-        Launcher::new(instance, shortcuts, config),
-    )
+    cpui::run(opts, Launcher::new(instance, shortcuts, config))
 }
 
 #[cfg(test)]

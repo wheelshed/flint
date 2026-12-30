@@ -42,6 +42,8 @@ pub struct AppConfig {
     /// Optional explicit proxy URL (e.g. `http://127.0.0.1:7897` or `socks5h://127.0.0.1:1080`).
     /// When empty, Flint automatically follows env vars and Linux desktop system proxy settings.
     pub proxy: String,
+    /// Optional preferred UI font family name (e.g. `Source Han Sans CN`, `LXGW WenKai`).
+    pub font: String,
 }
 
 impl Default for AppConfig {
@@ -51,6 +53,7 @@ impl Default for AppConfig {
             update_mode: UpdateMode::Manual,
             theme: ThemeMode::System,
             proxy: String::new(),
+            font: String::new(),
         }
     }
 }
