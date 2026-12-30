@@ -1,4 +1,5 @@
 mod apps;
+mod clipboard;
 mod config;
 mod history;
 mod icons;
@@ -20,12 +21,14 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use apps::{AppEntry, load_apps};
+use clipboard::{ClipFilter, ClipKind, ClipboardStore};
 use config::{AppConfig, ThemeMode, UpdateMode};
 use history::History;
 use install::{APP_ID, InstallKind};
 use updater::{CURRENT_VERSION, UpdateState, Updater};
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/flint-64.png");
+const BUILTIN_CLIPBOARD_ID: &str = "flint:clipboard";
 
 /// Panel geometry aligned with Switchblade (`design.blood`: 750×460, 56/44 bars, 12/7/19 spine)
 /// and Tinycast (`Theme.swift`: 750×475, 56 header, 0.18 top margin).
@@ -40,6 +43,8 @@ const SPINE_X: f32 = INSET_OUTER + PAD_INNER; // 19px optical spine
 const ROW_SLOT_H: f32 = 38.0;
 const ROW_PILL_H: f32 = 36.0;
 const ROW_ICON_SIZE: f32 = 22.0;
+/// Switchblade `design.blood`: left split list column width in Clipboard History.
+const CLIP_SPLIT_X: f32 = 330.0;
 /// Switchblade `src/input/scroll.blood`: 22pt top fade, short bottom fade so the peeking row stays legible.
 const SCROLL_FADE_TOP: f32 = 22.0;
 const SCROLL_FADE_BOT: f32 = 22.0;
@@ -49,6 +54,7 @@ const HOVER_ARM_SLOP: f32 = 3.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Search,
+    Clipboard,
     Settings,
 }
 
@@ -163,6 +169,13 @@ struct Launcher {
     icons: icons::IconLoader,
     icons_requested: bool,
     running_xids: HashMap<String, u32>,
+    clipboard: ClipboardStore,
+    clip_query: String,
+    clip_filter: ClipFilter,
+    clip_results: Vec<usize>,
+    clip_selected: usize,
+    clip_need_focus: bool,
+    clip_need_scroll: bool,
     history: History,
     matcher: Matcher,
     query: String,
@@ -201,7 +214,8 @@ impl Launcher {
 
         let install_kind = install::detect_install_kind();
         let autostart = install::is_autostart_enabled();
-        let apps = load_apps();
+        let apps = load_all_entries();
+        let clipboard = ClipboardStore::load();
         let history = History::load();
         let hotkey_draft = config.hotkey.clone();
         let proxy_draft = config.proxy.clone();
@@ -228,6 +242,13 @@ impl Launcher {
             icons: icons::IconLoader::new(),
             icons_requested: false,
             running_xids: HashMap::new(),
+            clipboard,
+            clip_query: String::new(),
+            clip_filter: ClipFilter::All,
+            clip_results: Vec::new(),
+            clip_selected: 0,
+            clip_need_focus: false,
+            clip_need_scroll: false,
             history,
             matcher: Matcher::new(Config::DEFAULT),
             query: String::new(),
@@ -243,6 +264,7 @@ impl Launcher {
         };
         launcher.refresh_running_windows();
         launcher.refilter();
+        launcher.refilter_clips();
         launcher
     }
 
@@ -333,6 +355,69 @@ impl Launcher {
         self.hover_anchor = pointer;
     }
 
+    fn open_clipboard(&mut self) {
+        self.view = View::Clipboard;
+        self.clip_query.clear();
+        self.clip_filter = ClipFilter::All;
+        self.refilter_clips();
+        self.clip_selected = 0;
+        self.clip_need_focus = true;
+        self.clip_need_scroll = true;
+        self.hover_armed = false;
+        self.hover_anchor = None;
+    }
+
+    fn refilter_clips(&mut self) {
+        self.clip_results = self
+            .clipboard
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                self.clip_filter.matches(item) && item.matches_query(&self.clip_query)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if self.clip_results.is_empty() {
+            self.clip_selected = 0;
+        } else {
+            self.clip_selected = self.clip_selected.min(self.clip_results.len() - 1);
+        }
+    }
+
+    fn move_clip_selection(&mut self, delta: isize) {
+        if self.clip_results.is_empty() {
+            self.clip_selected = 0;
+            return;
+        }
+        let len = self.clip_results.len() as isize;
+        self.clip_selected = (self.clip_selected as isize + delta).clamp(0, len - 1) as usize;
+        self.clip_need_scroll = true;
+    }
+
+    fn copy_selected_clip(&mut self, ui: &mut Ui<'_>) {
+        let Some(&idx) = self.clip_results.get(self.clip_selected) else {
+            return;
+        };
+        let item = self.clipboard.items[idx].clone();
+        match item.kind {
+            ClipKind::Image => {
+                if let Some(img) = self.clipboard.load_image_for_copy(&item) {
+                    ui.copy_image(img);
+                } else {
+                    return;
+                }
+            }
+            _ => {
+                ui.copy_text(&item.text);
+            }
+        }
+        self.clipboard.mark_copied(item.id);
+        self.refilter_clips();
+        self.was_focused = false;
+        ui.hide_window();
+    }
+
     fn open_settings(&mut self) {
         self.view = View::Settings;
         self.hotkey_draft = self.config.hotkey.clone();
@@ -404,7 +489,7 @@ impl Launcher {
     }
 
     fn reload_apps(&mut self) {
-        self.apps = load_apps();
+        self.apps = load_all_entries();
         self.icons.cache.clear();
         self.icons_requested = false;
         self.refresh_running_windows();
@@ -476,6 +561,11 @@ impl Launcher {
     fn launch_at(&mut self, result_idx: usize, force_new: bool, ui: &mut Ui<'_>) {
         if let Some(&app_idx) = self.results.get(result_idx) {
             let app = &self.apps[app_idx];
+            if app.id == BUILTIN_CLIPBOARD_ID {
+                self.history.record(&app.id);
+                self.open_clipboard();
+                return;
+            }
             self.history.record(&app.id);
             let activated = !force_new
                 && self
@@ -575,7 +665,7 @@ impl Launcher {
 
             let input = ui
                 .text_input(&mut self.query)
-                .placeholder("搜索应用…")
+                .placeholder("搜索应用")
                 .unframed()
                 .large()
                 .autofocus()
@@ -676,7 +766,11 @@ impl Launcher {
                                                                     .bg(badge_bg),
                                                             )
                                                             .children(|ui| {
-                                                                if app.terminal {
+                                                                if app.id == BUILTIN_CLIPBOARD_ID {
+                                                                    ui.icon(IconName::Clipboard)
+                                                                        .size(12)
+                                                                        .text_color(badge_fg);
+                                                                } else if app.terminal {
                                                                     ui.icon(IconName::Terminal)
                                                                         .size(12)
                                                                         .text_color(badge_fg);
@@ -852,6 +946,519 @@ impl Launcher {
             self.launch_at(self.selected, shift_held, ui);
         } else if let Some(idx) = clicked_idx {
             self.launch_at(idx, shift_held, ui);
+        }
+    }
+
+    /// Split-pane Clipboard History modeled directly after Switchblade
+    /// (`site/assets/clipboard.webp`, `view_clipboard.blood`, `CLIP_SPLIT_X = 330`).
+    fn ui_clipboard(&mut self, ui: &mut Ui<'_>, p: &Palette) {
+        let pointer = ui.input().pointer;
+        self.update_hover_arming(pointer);
+
+        let move_down = ui.take_key(Key::Down) || ui.shortcut_pressed(Shortcut::new('j').ctrl());
+        let move_up = ui.take_key(Key::Up) || ui.shortcut_pressed(Shortcut::new('k').ctrl());
+        let page_down = ui.take_key(Key::PageDown);
+        let page_up = ui.take_key(Key::PageUp);
+        let cycle_filter = ui.take_key(Key::Tab);
+        let pin_shortcut = ui.shortcut_pressed(Shortcut::new('p').ctrl());
+        let delete_shortcut = ui.shortcut_pressed(Shortcut::new('d').ctrl());
+        let submit = ui.take_key(Key::Enter);
+        let escape = ui.take_key(Key::Escape);
+        let edit_cmd = capture_input_edit_cmd(ui);
+
+        if move_down {
+            self.move_clip_selection(1);
+            self.disarm_hover(pointer);
+        } else if move_up {
+            self.move_clip_selection(-1);
+            self.disarm_hover(pointer);
+        } else if page_down {
+            self.move_clip_selection(8);
+            self.disarm_hover(pointer);
+        } else if page_up {
+            self.move_clip_selection(-8);
+            self.disarm_hover(pointer);
+        }
+
+        if cycle_filter {
+            self.clip_filter = self.clip_filter.next();
+            self.clip_selected = 0;
+            self.clip_need_scroll = true;
+            self.refilter_clips();
+        }
+
+        if escape {
+            if !self.clip_query.is_empty() {
+                self.clip_query.clear();
+                self.refilter_clips();
+                self.clip_need_focus = true;
+            } else {
+                self.back_to_search();
+                return;
+            }
+        }
+
+        if submit {
+            self.copy_selected_clip(ui);
+            return;
+        }
+
+        let mut go_back = false;
+        let mut selected_filter: Option<ClipFilter> = None;
+        let mut clicked_row: Option<usize> = None;
+        let mut double_clicked_row: Option<usize> = None;
+        let mut trigger_pin = pin_shortcut;
+        let mut trigger_delete = delete_shortcut;
+        let mut trigger_copy = false;
+
+        // 1. Header (56px, back arrow + unframed search field)
+        ui.container(
+            Style::row()
+                .w_fill()
+                .h(HEADER_H)
+                .px(INSET_OUTER)
+                .gap(8)
+                .items_center(),
+        )
+        .drag_window()
+        .children(|ui| {
+            let (_, back_resp) = ui
+                .container(
+                    Style::row()
+                        .w(28)
+                        .h(28)
+                        .rounded(7)
+                        .items_center()
+                        .justify_center(),
+                )
+                .hover(|s| s.bg(p.pill_hover))
+                .children_with_response(|ui| {
+                    ui.icon(IconName::ArrowLeft).size(15).text_color(p.text);
+                });
+            if back_resp.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if back_resp.clicked() {
+                go_back = true;
+            }
+
+            let input = ui
+                .text_input(&mut self.clip_query)
+                .placeholder("搜索剪贴板")
+                .unframed()
+                .large()
+                .autofocus()
+                .w_fill()
+                .response();
+
+            if std::mem::take(&mut self.clip_need_focus) {
+                ui.focus(&input);
+            }
+            let mut changed = input.changed();
+            if let Some(cmd) = edit_cmd {
+                changed |= apply_input_edit_cmd(ui, &input, &mut self.clip_query, cmd);
+            }
+            if changed {
+                self.clip_selected = 0;
+                self.clip_need_scroll = true;
+                self.refilter_clips();
+            }
+        });
+
+        // 2. Borderless filter chips bar + item count (Switchblade `view_clipboard.blood`)
+        ui.container(
+            Style::row()
+                .w_fill()
+                .h(28)
+                .px(INSET_OUTER)
+                .pb(4)
+                .items_center()
+                .justify_between(),
+        )
+        .children(|ui| {
+            ui.container(Style::row().gap(4).items_center())
+                .children(|ui| {
+                    for filter in ClipFilter::ALL {
+                        let active = filter == self.clip_filter;
+                        let mut style = Style::row()
+                            .h(22)
+                            .px(9)
+                            .rounded(11)
+                            .items_center()
+                            .justify_center();
+                        if active {
+                            style = style.bg(p.row_selected);
+                        }
+                        let (_, resp) = ui
+                            .container(style)
+                            .hover(|s| if active { s } else { s.bg(p.row_hover) })
+                            .children_with_response(|ui| {
+                                let t = ui
+                                    .text(filter.label())
+                                    .text_size(12)
+                                    .text_color(if active { p.text } else { p.text_muted });
+                                if active {
+                                    t.font_medium();
+                                }
+                            });
+                        if resp.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        if resp.clicked() {
+                            selected_filter = Some(filter);
+                        }
+                    }
+                });
+
+            ui.container(Style::row().px(PAD_INNER).items_center())
+                .children(|ui| {
+                    ui.text(format!("{} 项", self.clip_results.len()))
+                        .text_size(12)
+                        .text_color(p.text_dim);
+                });
+        });
+
+        // 3. Split pane: 330px left list | 1px divider | right preview card + metadata
+        let selected_item = self
+            .clip_results
+            .get(self.clip_selected)
+            .and_then(|&idx| self.clipboard.items.get(idx))
+            .cloned();
+
+        ui.container(Style::row().w_fill().h_fill()).children(|ui| {
+            // Left list column (`CLIP_SPLIT_X = 330`)
+            ui.container(Style::column().w(CLIP_SPLIT_X).h_fill().px(INSET_OUTER))
+                .children(|ui| {
+                    if self.clip_results.is_empty() {
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .h_fill()
+                                .items_center()
+                                .justify_center(),
+                        )
+                        .children(|ui| {
+                            let msg = if self.clipboard.items.is_empty() {
+                                "暂无剪贴板记录"
+                            } else {
+                                "无匹配记录"
+                            };
+                            ui.text(msg).text_size(13).text_color(p.text_muted);
+                        });
+                    } else {
+                        let list_resp = ui
+                            .list(self.clip_results.len())
+                            .row_height(ROW_SLOT_H)
+                            .scrollbar(Scrollbar::Never)
+                            .fill()
+                            .show(|ui, idx| {
+                                let item = &self.clipboard.items[self.clip_results[idx]];
+                                let is_selected = idx == self.clip_selected;
+                                let hover_armed = self.hover_armed;
+
+                                let row_style = Style::row()
+                                    .w_fill()
+                                    .h(ROW_PILL_H)
+                                    .px(PAD_INNER)
+                                    .gap(9)
+                                    .rounded(10)
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(if is_selected { p.row_selected } else { p.bg });
+
+                                let (_, resp) = ui
+                                    .container(Style::row().w_fill().h(ROW_SLOT_H).items_center())
+                                    .children(|ui| {
+                                        ui.container(row_style)
+                                            .hover(|s| {
+                                                if is_selected || !hover_armed {
+                                                    s
+                                                } else {
+                                                    s.bg(p.row_hover)
+                                                }
+                                            })
+                                            .children_with_response(|ui| {
+                                                ui.container(
+                                                    Style::row().gap(9).items_center().w_fill(),
+                                                )
+                                                .children(|ui| {
+                                                    let (icon, bg, fg) = match item.kind {
+                                                        ClipKind::Link => (
+                                                            IconName::Link,
+                                                            p.badge_tones[0].0,
+                                                            p.badge_tones[0].1,
+                                                        ),
+                                                        ClipKind::Image => (
+                                                            IconName::Image,
+                                                            p.badge_tones[1].0,
+                                                            p.badge_tones[1].1,
+                                                        ),
+                                                        ClipKind::Code => (
+                                                            IconName::Code,
+                                                            p.badge_tones[2].0,
+                                                            p.badge_tones[2].1,
+                                                        ),
+                                                        ClipKind::Text => (
+                                                            IconName::FileText,
+                                                            p.kbd_bg,
+                                                            p.text_muted,
+                                                        ),
+                                                    };
+                                                    ui.container(
+                                                        Style::row()
+                                                            .w(ROW_ICON_SIZE)
+                                                            .h(ROW_ICON_SIZE)
+                                                            .rounded(6)
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .bg(bg),
+                                                    )
+                                                    .children(|ui| {
+                                                        ui.icon(icon).size(12).text_color(fg);
+                                                    });
+
+                                                    ui.text(item.list_title())
+                                                        .text_size(13)
+                                                        .text_color(p.text)
+                                                        .truncate()
+                                                        .w_fill();
+                                                });
+
+                                                if item.pinned {
+                                                    ui.icon(IconName::Pin)
+                                                        .size(11)
+                                                        .text_color(p.text_dim);
+                                                }
+                                            })
+                                    });
+
+                                if resp.hovered() {
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                if resp.double_clicked() {
+                                    double_clicked_row = Some(idx);
+                                } else if resp.clicked() {
+                                    clicked_row = Some(idx);
+                                }
+                            });
+
+                        if std::mem::take(&mut self.clip_need_scroll)
+                            && !self.clip_results.is_empty()
+                        {
+                            ui.scroll_to_row(&list_resp, self.clip_selected);
+                        }
+
+                        let (has_above, has_below) = match ui.scroll_metrics(&list_resp) {
+                            Some(m) => (m.offset > 2.0, m.offset < m.max_offset() - 2.0),
+                            None => (false, self.clip_results.len() > 8),
+                        };
+                        if has_above {
+                            ui.container(
+                                Style::row()
+                                    .absolute()
+                                    .left(0)
+                                    .right(0)
+                                    .top(0)
+                                    .h(SCROLL_FADE_TOP)
+                                    .bg_gradient(Gradient::linear(180.0, p.bg, p.bg.alpha(0.0))),
+                            )
+                            .children(|_| {});
+                        }
+                        if has_below {
+                            ui.container(
+                                Style::row()
+                                    .absolute()
+                                    .left(0)
+                                    .right(0)
+                                    .bottom(0)
+                                    .h(SCROLL_FADE_BOT)
+                                    .bg_gradient(Gradient::linear(180.0, p.bg.alpha(0.0), p.bg)),
+                            )
+                            .children(|_| {});
+                        }
+                    }
+                });
+
+            // Quiet 1px split-pane divider
+            ui.container(Style::column().w(1).h_fill().py(4).bg(p.divider))
+                .children(|_| {});
+
+            // Right preview & metadata pane (Switchblade: 16px after divider, ends on 19px right spine)
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .h_fill()
+                    .pl(16)
+                    .pr(SPINE_X)
+                    .pt(2)
+                    .pb(6)
+                    .gap(12),
+            )
+            .children(|ui| {
+                if let Some(item) = &selected_item {
+                    // Preview card (Switchblade borderless tonal surface)
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .h_fill()
+                            .p(14)
+                            .rounded(10)
+                            .bg(p.surface)
+                            .border(1, p.border),
+                    )
+                    .children(|ui| {
+                        if item.kind == ClipKind::Image {
+                            if let Some(bmp) = self.clipboard.bitmap_for(item) {
+                                let (bw, bh) = bmp.size();
+                                let (bw, bh) = (bw as f32, bh as f32);
+                                let scale = (358.0_f32 / bw.max(1.0))
+                                    .min(198.0_f32 / bh.max(1.0))
+                                    .min(1.0_f32);
+                                let dw = (bw * scale).max(24.0);
+                                let dh = (bh * scale).max(24.0);
+                                ui.container(
+                                    Style::column()
+                                        .w_fill()
+                                        .h_fill()
+                                        .items_center()
+                                        .justify_center(),
+                                )
+                                .children(|ui| {
+                                    ui.image(bmp).size(dw, dh);
+                                });
+                            } else {
+                                ui.container(
+                                    Style::column()
+                                        .w_fill()
+                                        .h_fill()
+                                        .items_center()
+                                        .justify_center(),
+                                )
+                                .children(|ui| {
+                                    ui.text("图片无法加载")
+                                        .text_size(12.5)
+                                        .text_color(p.text_muted);
+                                });
+                            }
+                        } else {
+                            let preview: String = item.text.chars().take(6000).collect();
+                            ui.scroll()
+                                .scrollbar(Scrollbar::Never)
+                                .style(Style::column().w_fill().h_fill())
+                                .children(|ui| {
+                                    let t = ui
+                                        .text(&preview)
+                                        .w_fill()
+                                        .text_size(12.5)
+                                        .line_height(19)
+                                        .text_color(p.text);
+                                    if item.kind == ClipKind::Code {
+                                        t.mono();
+                                    }
+                                });
+                        }
+                    });
+
+                    // Quiet 2-column metadata rows (exact Switchblade pattern)
+                    let type_val = if item.pinned {
+                        format!("{} · 已固定", item.kind.label())
+                    } else {
+                        item.kind.label().to_string()
+                    };
+                    ui.container(Style::column().w_fill().gap(6).px(2))
+                        .children(|ui| {
+                            clip_meta_row(ui, p, "类型", &type_val);
+                            clip_meta_row(ui, p, "大小", &item.size_label());
+                            clip_meta_row(ui, p, "时间", &item.relative_time());
+                        });
+                } else {
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .h_fill()
+                            .items_center()
+                            .justify_center(),
+                    )
+                    .children(|ui| {
+                        ui.text("复制任意文本或图片后自动记录")
+                            .text_size(12.5)
+                            .text_color(p.text_dim);
+                    });
+                }
+            });
+        });
+
+        // 4. Unified floating footer (38px)
+        ui.container(
+            Style::row()
+                .w_fill()
+                .h(FOOTER_H)
+                .px(INSET_OUTER)
+                .bg(p.bg)
+                .items_center()
+                .justify_between(),
+        )
+        .drag_window()
+        .children(|ui| {
+            ui.container(Style::row().h(28).px(PAD_INNER).gap(6).items_center())
+                .children(|ui| {
+                    ui.icon(IconName::Clipboard).size(13).text_color(p.text_dim);
+                    ui.text("剪贴板").text_size(12).text_color(p.text_dim);
+                });
+
+            ui.container(Style::row().gap(4).items_center())
+                .children(|ui| {
+                    if let Some(item) = &selected_item {
+                        let pin_label = if item.pinned {
+                            "取消固定"
+                        } else {
+                            "固定"
+                        };
+                        if footer_action(ui, p, pin_label, &["Ctrl", "P"], None, None) {
+                            trigger_pin = true;
+                        }
+                        if footer_action(ui, p, "删除", &["Ctrl", "D"], None, None) {
+                            trigger_delete = true;
+                        }
+                        if footer_action(ui, p, "复制", &["↵"], None, Some(p.text)) {
+                            trigger_copy = true;
+                        }
+                    } else if footer_action(ui, p, "返回", &["Esc"], None, None) {
+                        go_back = true;
+                    }
+                });
+        });
+
+        if go_back {
+            self.back_to_search();
+        } else if let Some(filter) = selected_filter {
+            self.clip_filter = filter;
+            self.clip_selected = 0;
+            self.clip_need_scroll = true;
+            self.refilter_clips();
+        } else if let Some(idx) = double_clicked_row {
+            self.clip_selected = idx;
+            self.copy_selected_clip(ui);
+        } else if let Some(idx) = clicked_row {
+            self.clip_selected = idx;
+        } else if trigger_copy {
+            self.copy_selected_clip(ui);
+        } else if trigger_pin {
+            if let Some(item) = selected_item {
+                self.clipboard.toggle_pin(item.id);
+                self.refilter_clips();
+                if let Some(new_pos) = self
+                    .clip_results
+                    .iter()
+                    .position(|&i| self.clipboard.items[i].id == item.id)
+                {
+                    self.clip_selected = new_pos;
+                    self.clip_need_scroll = true;
+                }
+            }
+        } else if trigger_delete && let Some(item) = selected_item {
+            self.clipboard.delete(item.id);
+            self.refilter_clips();
         }
     }
 
@@ -1267,6 +1874,7 @@ impl App for Launcher {
                         tray.set_menu(
                             &TrayMenu::new()
                                 .item(TrayItem::new("toggle", "打开 Flint"))
+                                .item(TrayItem::new("clipboard", "剪贴板历史"))
                                 .item(TrayItem::new("settings", "设置…"))
                                 .separator()
                                 .item(TrayItem::new("reload", "刷新应用"))
@@ -1289,6 +1897,10 @@ impl App for Launcher {
 
         self.request_icons(waker.clone());
         self.icons.poll();
+        self.clipboard.start_watcher(waker.clone());
+        if self.clipboard.poll() {
+            self.refilter_clips();
+        }
 
         let auto_mode =
             self.config.update_mode == UpdateMode::Auto && self.updater.supports_silent_auto();
@@ -1308,6 +1920,7 @@ impl App for Launcher {
         }
 
         let mut toggle = false;
+        let mut open_clipboard = false;
         let mut open_settings = false;
         let mut activation_token: Option<String> = None;
 
@@ -1316,6 +1929,7 @@ impl App for Launcher {
             match event {
                 TrayEvent::Clicked => toggle = true,
                 TrayEvent::Menu(id) if id == "toggle" => toggle = true,
+                TrayEvent::Menu(id) if id == "clipboard" => open_clipboard = true,
                 TrayEvent::Menu(id) if id == "settings" => open_settings = true,
                 TrayEvent::Menu(id) if id == "reload" => self.reload_apps(),
                 TrayEvent::Menu(id) if id == "update" => {
@@ -1354,6 +1968,11 @@ impl App for Launcher {
             self.open_settings();
             self.was_focused = false;
             app.focus_window(Window::MAIN);
+        } else if open_clipboard {
+            self.open_clipboard();
+            self.need_place = true;
+            self.was_focused = false;
+            app.focus_window(Window::MAIN);
         } else if toggle {
             if app.is_window_visible(Window::MAIN) {
                 self.was_focused = false;
@@ -1375,9 +1994,8 @@ impl App for Launcher {
         self.place_window(ui);
 
         let focused = ui.window_focused();
-        // Auto-hide on focus loss only in Search view (Tinycast `PaletteWindowController.swift`),
-        // so Settings stays open when switching out to copy proxy settings or during pkexec prompts.
-        if self.view == View::Search && self.was_focused && !focused {
+        // Auto-hide on focus loss in palette views (Search & Clipboard), never in Settings.
+        if self.view != View::Settings && self.was_focused && !focused {
             self.was_focused = false;
             ui.hide_window();
             if self.config.update_mode == UpdateMode::Auto
@@ -1398,10 +2016,16 @@ impl App for Launcher {
             self.reload_apps();
             self.request_icons(ui.waker());
         }
+        if ui.shortcut_pressed(Shortcut::new('v').ctrl().shift()) {
+            match self.view {
+                View::Clipboard => self.back_to_search(),
+                _ => self.open_clipboard(),
+            }
+        }
         if ui.shortcut_pressed(Shortcut::new(',').ctrl()) {
             match self.view {
-                View::Search => self.open_settings(),
                 View::Settings => self.back_to_search(),
+                _ => self.open_settings(),
             }
         }
 
@@ -1415,6 +2039,7 @@ impl App for Launcher {
         )
         .children(|ui| match self.view {
             View::Search => self.ui_search(ui, p),
+            View::Clipboard => self.ui_clipboard(ui, p),
             View::Settings => self.ui_settings(ui, p),
         });
     }
@@ -1549,6 +2174,32 @@ fn next_word_boundary(text: &str, pos: usize) -> usize {
         }
     }
     text.len()
+}
+
+fn load_all_entries() -> Vec<AppEntry> {
+    let mut entries = load_apps();
+    entries.push(AppEntry {
+        id: BUILTIN_CLIPBOARD_ID.to_string(),
+        name: "剪贴板历史".to_string(),
+        subtitle: "搜索并复用最近复制的文本与图片".to_string(),
+        bin_name: "clipboard".to_string(),
+        icon_name: None,
+        startup_wm_class: None,
+        exec: Vec::new(),
+        terminal: false,
+        search_key: "剪贴板历史 剪贴板 jiantiebanlishi jiantieban jtb clipboard clip cb history"
+            .to_string(),
+    });
+    entries.sort_by_key(|a| a.name.to_lowercase());
+    entries
+}
+
+fn clip_meta_row(ui: &mut Ui<'_>, p: &Palette, label: &str, value: &str) {
+    ui.container(Style::row().w_fill().items_center().justify_between())
+        .children(|ui| {
+            ui.text(label).text_size(12).text_color(p.text_dim);
+            ui.text(value).text_size(12).text_color(p.text_muted);
+        });
 }
 
 fn inset_divider(ui: &mut Ui<'_>, p: &Palette) {
@@ -1843,6 +2494,13 @@ mod tests {
             icons: icons::IconLoader::new(),
             icons_requested: true,
             running_xids: HashMap::new(),
+            clipboard: ClipboardStore::from_items_for_test(Vec::new()),
+            clip_query: String::new(),
+            clip_filter: ClipFilter::All,
+            clip_results: Vec::new(),
+            clip_selected: 0,
+            clip_need_focus: false,
+            clip_need_scroll: false,
             history: History::default(),
             matcher: Matcher::new(Config::DEFAULT),
             query: String::new(),
@@ -1902,6 +2560,13 @@ mod tests {
             icons: icons::IconLoader::new(),
             icons_requested: true,
             running_xids: HashMap::new(),
+            clipboard: ClipboardStore::from_items_for_test(Vec::new()),
+            clip_query: String::new(),
+            clip_filter: ClipFilter::All,
+            clip_results: Vec::new(),
+            clip_selected: 0,
+            clip_need_focus: false,
+            clip_need_scroll: false,
             history: History::default(),
             matcher: Matcher::new(Config::DEFAULT),
             query: "google chrome".into(),

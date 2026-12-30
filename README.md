@@ -15,8 +15,9 @@
 
 - 扫描 `.desktop` 应用与图标，支持名称、命令、全拼及拼音首字母模糊匹配，按使用频率排序。
 - 回车优先切回 X11 上已打开的窗口，避免重复启动；`Shift+Enter` 强制新开实例。
+- 剪贴板历史（搜索 `cb` / `剪贴板` 或按 `Ctrl+Shift+V`）：基于 X11 `XFixes` 事件监听文本、链接、代码与 PNG 图片，支持双栏预览、过滤、固定与去重（自动跳过密码管理器敏感项）。
 - 常驻系统托盘，单实例运行，支持修改全局快捷键、浅/深色主题与 XDG 开机自启。
-- 内置 GitHub Releases 更新检查与升级，自动读取环境或桌面系统代理（`gsettings` / `kioslaverc`）。
+- 内置 GitHub Releases 更新检查与热重启升级，自动读取环境或桌面系统代理（`gsettings` / `kioslaverc`）。
 
 ## 安装
 
@@ -51,16 +52,23 @@ curl -fsSL -o /tmp/flint.rpm \
 | `Enter` / `Shift+Enter` | 打开或切回已开窗口 / 强制新开 |
 | `Ctrl+Backspace`、`Alt+Backspace`、`Ctrl+W` | 删除前一个词 |
 | `Ctrl+Delete` / `Ctrl+U` / `Ctrl+L` | 删除后一个词 / 清空至行首 / 全选 |
+| `Ctrl+Shift+V` | 打开或关闭剪贴板历史（剪贴板内 `Ctrl+P` 固定、`Ctrl+D` 删除、`Tab` 切分类） |
 | `Ctrl+,` | 打开或关闭设置 |
 | `Ctrl+R` | 重新扫描应用与图标 |
 | `Esc` | 清空输入、返回或隐藏 |
 | `Ctrl+Q` | 退出 |
 
-## 设置
+## 剪贴板与设置
 
-按 `Ctrl+,` 或点击右下角入口进入设置，可调整快捷键、主题、开机自启、更新策略与代理：
+按 `Ctrl+Shift+V`（或在搜索框输入 `cb` / `剪贴板`）打开剪贴板历史，按 `Ctrl+,` 进入设置：
 
 <div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/clipboard-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/clipboard-light.png" />
+    <img src="assets/clipboard-dark.png" width="680" alt="Flint clipboard" />
+  </picture>
+  <br /><br />
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/settings-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="assets/settings-light.png" />

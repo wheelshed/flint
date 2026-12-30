@@ -309,7 +309,8 @@ pub fn decode_icon(path: &Path) -> Option<Bitmap> {
 
 fn render_svg_to_bitmap(bytes: &[u8], size: u32) -> Option<Bitmap> {
     let opt = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(bytes, &opt).ok()?;
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_data(bytes, &opt, &resolvers).ok()?;
     let tree_size = tree.size();
     let w = tree_size.width();
     let h = tree_size.height();

@@ -1,0 +1,826 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cpui::{Bitmap, ClipboardImage, Waker};
+use serde::{Deserialize, Serialize};
+
+const MAX_ITEMS: usize = 200;
+#[cfg(target_os = "linux")]
+const MAX_TEXT_BYTES: usize = 512 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipKind {
+    Text,
+    Link,
+    Code,
+    Image,
+}
+
+impl ClipKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipKind::Text => "文本",
+            ClipKind::Link => "链接",
+            ClipKind::Code => "代码",
+            ClipKind::Image => "图片",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipFilter {
+    All,
+    Pinned,
+    Links,
+    Images,
+}
+
+impl ClipFilter {
+    pub const ALL: [ClipFilter; 4] = [
+        ClipFilter::All,
+        ClipFilter::Pinned,
+        ClipFilter::Links,
+        ClipFilter::Images,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipFilter::All => "全部",
+            ClipFilter::Pinned => "已固定",
+            ClipFilter::Links => "链接",
+            ClipFilter::Images => "图片",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ClipFilter::All => ClipFilter::Pinned,
+            ClipFilter::Pinned => ClipFilter::Links,
+            ClipFilter::Links => ClipFilter::Images,
+            ClipFilter::Images => ClipFilter::All,
+        }
+    }
+
+    pub fn matches(self, item: &ClipItem) -> bool {
+        match self {
+            ClipFilter::All => true,
+            ClipFilter::Pinned => item.pinned,
+            ClipFilter::Links => item.kind == ClipKind::Link,
+            ClipFilter::Images => item.kind == ClipKind::Image,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipItem {
+    pub id: u64,
+    pub kind: ClipKind,
+    pub text: String,
+    pub image_file: Option<String>,
+    pub image_size: Option<(u32, u32)>,
+    pub byte_len: usize,
+    pub hash: u64,
+    pub pinned: bool,
+    pub copied_at: u64,
+}
+
+impl ClipItem {
+    /// Single-line title shown in the left list column.
+    pub fn list_title(&self) -> String {
+        if self.kind == ClipKind::Image {
+            if let Some((w, h)) = self.image_size {
+                return format!("图片 · {w}×{h}");
+            }
+            return "图片".to_string();
+        }
+        let collapsed: String = self
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if collapsed.is_empty() {
+            "(空白)".to_string()
+        } else {
+            truncate_chars(&collapsed, 72)
+        }
+    }
+
+    pub fn size_label(&self) -> String {
+        if self.kind == ClipKind::Image {
+            let kb = format_bytes(self.byte_len);
+            if let Some((w, h)) = self.image_size {
+                return format!("{w} × {h} · {kb}");
+            }
+            return kb;
+        }
+        let lines = self.text.lines().count().max(1);
+        let chars = self.text.chars().count();
+        if lines > 1 {
+            format!("{lines} 行 · {chars} 字符")
+        } else {
+            format!("{chars} 字符")
+        }
+    }
+
+    pub fn relative_time(&self) -> String {
+        let now = now_secs();
+        let diff = now.saturating_sub(self.copied_at);
+        match diff {
+            0..=45 => "刚刚".to_string(),
+            46..=3_599 => format!("{} 分钟前", (diff / 60).max(1)),
+            3_600..=86_399 => format!("{} 小时前", diff / 3_600),
+            _ => format!("{} 天前", diff / 86_400),
+        }
+    }
+
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if self.kind == ClipKind::Image {
+            let title = self.list_title().to_lowercase();
+            return title.contains(&q) || "image png tupian tp 图片".contains(&q);
+        }
+        let hay = self.text.to_lowercase();
+        q.split_whitespace().all(|tok| hay.contains(tok))
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum ClipEvent {
+    Text(String),
+    Image(Vec<u8>),
+}
+
+pub struct ClipboardStore {
+    dir: PathBuf,
+    pub items: Vec<ClipItem>,
+    next_id: u64,
+    bitmaps: HashMap<u64, Bitmap>,
+    last_self_hash: Option<u64>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    tx: Sender<ClipEvent>,
+    rx: Receiver<ClipEvent>,
+    watcher_started: bool,
+}
+
+impl ClipboardStore {
+    pub fn load() -> Self {
+        let dir = clipboard_dir();
+        let history_path = dir.join("history.json");
+        let mut items: Vec<ClipItem> = fs::read_to_string(&history_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        // Drop image entries whose PNG file is missing on disk.
+        items.retain(|it| {
+            if it.kind == ClipKind::Image {
+                it.image_file
+                    .as_ref()
+                    .is_some_and(|f| dir.join(f).is_file())
+            } else {
+                !it.text.trim().is_empty()
+            }
+        });
+        sort_items(&mut items);
+        let next_id = items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        let (tx, rx) = mpsc::channel();
+        Self {
+            dir,
+            items,
+            next_id,
+            bitmaps: HashMap::new(),
+            last_self_hash: None,
+            tx,
+            rx,
+            watcher_started: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_items_for_test(mut items: Vec<ClipItem>) -> Self {
+        sort_items(&mut items);
+        let next_id = items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        let (tx, rx) = mpsc::channel();
+        Self {
+            dir: std::env::temp_dir().join("flint-clip-test"),
+            items,
+            next_id,
+            bitmaps: HashMap::new(),
+            last_self_hash: None,
+            tx,
+            rx,
+            watcher_started: true,
+        }
+    }
+
+    pub fn start_watcher(&mut self, waker: Waker) {
+        if self.watcher_started {
+            return;
+        }
+        self.watcher_started = true;
+        #[cfg(target_os = "linux")]
+        {
+            let tx = self.tx.clone();
+            std::thread::Builder::new()
+                .name("flint-clipboard".into())
+                .spawn(move || linux_watcher::run(tx, waker))
+                .ok();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = waker;
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                ClipEvent::Text(text) => changed |= self.record_text(text),
+                ClipEvent::Image(png) => changed |= self.record_image(png),
+            }
+        }
+        changed
+    }
+
+    pub fn record_text(&mut self, text: String) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let hash = fnv1a_64(text.as_bytes());
+        if self.last_self_hash == Some(hash) {
+            self.last_self_hash = None;
+            return false;
+        }
+        let now = now_secs();
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|it| it.kind != ClipKind::Image && it.hash == hash)
+        {
+            existing.copied_at = now;
+            sort_items(&mut self.items);
+            self.save();
+            return true;
+        }
+
+        let kind = classify_text(&text);
+        let byte_len = text.len();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push(ClipItem {
+            id,
+            kind,
+            text,
+            image_file: None,
+            image_size: None,
+            byte_len,
+            hash,
+            pinned: false,
+            copied_at: now,
+        });
+        sort_items(&mut self.items);
+        self.evict_excess();
+        self.save();
+        true
+    }
+
+    pub fn record_image(&mut self, png: Vec<u8>) -> bool {
+        if png.is_empty() {
+            return false;
+        }
+        let hash = fnv1a_64(&png);
+        if self.last_self_hash == Some(hash) {
+            self.last_self_hash = None;
+            return false;
+        }
+        let now = now_secs();
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|it| it.kind == ClipKind::Image && it.hash == hash)
+        {
+            existing.copied_at = now;
+            sort_items(&mut self.items);
+            self.save();
+            return true;
+        }
+
+        let Some(bitmap) = Bitmap::from_png(&png).ok() else {
+            return false;
+        };
+        let size = bitmap.size();
+        let id = self.next_id;
+        self.next_id += 1;
+        let filename = format!("{id}.png");
+        let _ = fs::create_dir_all(&self.dir);
+        if fs::write(self.dir.join(&filename), &png).is_err() {
+            return false;
+        }
+        self.bitmaps.insert(id, bitmap);
+        self.items.push(ClipItem {
+            id,
+            kind: ClipKind::Image,
+            text: String::new(),
+            image_file: Some(filename),
+            image_size: Some(size),
+            byte_len: png.len(),
+            hash,
+            pinned: false,
+            copied_at: now,
+        });
+        sort_items(&mut self.items);
+        self.evict_excess();
+        self.save();
+        true
+    }
+
+    pub fn toggle_pin(&mut self, id: u64) -> bool {
+        let Some(item) = self.items.iter_mut().find(|it| it.id == id) else {
+            return false;
+        };
+        item.pinned = !item.pinned;
+        sort_items(&mut self.items);
+        self.save();
+        true
+    }
+
+    pub fn delete(&mut self, id: u64) -> bool {
+        let Some(pos) = self.items.iter().position(|it| it.id == id) else {
+            return false;
+        };
+        let removed = self.items.remove(pos);
+        self.bitmaps.remove(&removed.id);
+        if let Some(file) = removed.image_file {
+            let _ = fs::remove_file(self.dir.join(file));
+        }
+        self.save();
+        true
+    }
+
+    pub fn mark_copied(&mut self, id: u64) {
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == id) {
+            self.last_self_hash = Some(item.hash);
+            item.copied_at = now_secs();
+            sort_items(&mut self.items);
+            self.save();
+        }
+    }
+
+    pub fn load_image_for_copy(&self, item: &ClipItem) -> Option<ClipboardImage> {
+        let file = item.image_file.as_ref()?;
+        let bytes = fs::read(self.dir.join(file)).ok()?;
+        ClipboardImage::from_png(bytes)
+    }
+
+    pub fn bitmap_for(&mut self, item: &ClipItem) -> Option<&Bitmap> {
+        if item.kind != ClipKind::Image {
+            return None;
+        }
+        let id = item.id;
+        if !self.bitmaps.contains_key(&id) {
+            let file = item.image_file.as_ref()?;
+            let bytes = fs::read(self.dir.join(file)).ok()?;
+            let bmp = Bitmap::from_png(&bytes).ok()?;
+            self.bitmaps.insert(id, bmp);
+        }
+        self.bitmaps.get(&id)
+    }
+
+    fn evict_excess(&mut self) {
+        while self.items.len() > MAX_ITEMS {
+            // Remove oldest unpinned entry from the tail.
+            if let Some(pos) = self.items.iter().rposition(|it| !it.pinned) {
+                let removed = self.items.remove(pos);
+                self.bitmaps.remove(&removed.id);
+                if let Some(file) = removed.image_file {
+                    let _ = fs::remove_file(self.dir.join(file));
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn save(&self) {
+        if fs::create_dir_all(&self.dir).is_err() {
+            return;
+        }
+        let path = self.dir.join("history.json");
+        if let Ok(json) = serde_json::to_string_pretty(&self.items) {
+            let tmp = self
+                .dir
+                .join(format!("history.json.tmp.{}", std::process::id()));
+            if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+pub fn classify_text(text: &str) -> ClipKind {
+    let trimmed = text.trim();
+    if !trimmed.contains(char::is_whitespace)
+        && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+    {
+        return ClipKind::Link;
+    }
+    let code_markers = [
+        "fn ", "pub ", "let ", "const ", "import ", "def ", "class ", "struct ", "SELECT ", "git ",
+        "curl ", "docker ", "#!/", "=>", "::", "->",
+    ];
+    let has_braces = trimmed.contains('{') && trimmed.contains('}');
+    let has_marker = code_markers.iter().any(|m| trimmed.contains(m));
+    if has_braces || has_marker {
+        return ClipKind::Code;
+    }
+    ClipKind::Text
+}
+
+fn sort_items(items: &mut [ClipItem]) {
+    items.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.copied_at.cmp(&a.copied_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+}
+
+fn clipboard_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("flint")
+        .join("clipboard")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn format_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Event-driven X11 `CLIPBOARD` watcher using `XFixes` (`SET_SELECTION_OWNER`),
+/// with ICCCM `owner + TIMESTAMP` polling fallback (Switchblade `os_linux_clip_watch.h`),
+/// `INCR` chunked transfer (matching `cpui/src/platform/linux.rs`), and
+/// `x-kde-passwordManagerHint` privacy filtering (Switchblade `clip_secrets.blood`).
+#[cfg(target_os = "linux")]
+mod linux_watcher {
+    use std::sync::mpsc::Sender;
+    use std::time::{Duration, Instant};
+
+    use cpui::Waker;
+    use x11rb::CURRENT_TIME;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
+    use x11rb::protocol::xproto::{
+        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, Property, Window,
+        WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+
+    use super::{ClipEvent, MAX_IMAGE_BYTES, MAX_TEXT_BYTES};
+
+    struct Atoms {
+        clipboard: Atom,
+        targets: Atom,
+        utf8_string: Atom,
+        string: Atom,
+        image_png: Atom,
+        incr: Atom,
+        property: Atom,
+        timestamp: Atom,
+        kde_secret: Atom,
+    }
+
+    impl Atoms {
+        fn intern(conn: &RustConnection) -> Option<Self> {
+            let get = |name: &[u8]| -> Option<Atom> {
+                conn.intern_atom(false, name)
+                    .ok()?
+                    .reply()
+                    .ok()
+                    .map(|r| r.atom)
+            };
+            Some(Self {
+                clipboard: get(b"CLIPBOARD")?,
+                targets: get(b"TARGETS")?,
+                utf8_string: get(b"UTF8_STRING")?,
+                string: AtomEnum::STRING.into(),
+                image_png: get(b"image/png")?,
+                incr: get(b"INCR")?,
+                property: get(b"FLINT_CLIP_DATA")?,
+                timestamp: get(b"TIMESTAMP")?,
+                kde_secret: get(b"x-kde-passwordManagerHint")?,
+            })
+        }
+    }
+
+    pub fn run(tx: Sender<ClipEvent>, waker: Waker) {
+        let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+            return;
+        };
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return;
+        };
+        let Some(atoms) = Atoms::intern(&conn) else {
+            return;
+        };
+        let Ok(win) = conn.generate_id() else {
+            return;
+        };
+        let aux = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        if conn
+            .create_window(
+                0,
+                win,
+                screen.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &aux,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = conn.flush();
+
+        // Try XFixes event-driven mode first (0% idle CPU).
+        let use_xfixes = conn
+            .xfixes_query_version(5, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some()
+            && conn
+                .xfixes_select_selection_input(
+                    win,
+                    atoms.clipboard,
+                    SelectionEventMask::SET_SELECTION_OWNER,
+                )
+                .is_ok()
+            && conn.flush().is_ok();
+
+        if use_xfixes {
+            while let Ok(ev) = conn.wait_for_event() {
+                if let Event::XfixesSelectionNotify(notify) = ev
+                    && notify.selection == atoms.clipboard
+                    && notify.owner != x11rb::NONE
+                    && notify.owner != win
+                    && let Some(item) = capture_clipboard(&conn, win, &atoms)
+                {
+                    if tx.send(item).is_err() {
+                        return;
+                    }
+                    waker.wake();
+                }
+            }
+        } else {
+            // Fallback: ICCCM owner + TIMESTAMP check every 700ms.
+            let mut last_owner: Window = 0;
+            let mut last_ts: u32 = 0;
+            loop {
+                std::thread::sleep(Duration::from_millis(700));
+                let owner = conn
+                    .get_selection_owner(atoms.clipboard)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| r.owner)
+                    .unwrap_or(0);
+                if owner == 0 || owner == win {
+                    continue;
+                }
+                let ts = query_timestamp(&conn, win, &atoms).unwrap_or(0);
+                if owner != last_owner || (ts != 0 && ts != last_ts) {
+                    last_owner = owner;
+                    if ts != 0 {
+                        last_ts = ts;
+                    }
+                    if let Some(item) = capture_clipboard(&conn, win, &atoms) {
+                        if tx.send(item).is_err() {
+                            return;
+                        }
+                        waker.wake();
+                    }
+                }
+            }
+        }
+    }
+
+    fn query_timestamp(conn: &RustConnection, win: Window, atoms: &Atoms) -> Option<u32> {
+        let bytes = request_selection(conn, win, atoms, atoms.timestamp, 16)?;
+        if bytes.len() >= 4 {
+            Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        } else {
+            None
+        }
+    }
+
+    fn capture_clipboard(conn: &RustConnection, win: Window, atoms: &Atoms) -> Option<ClipEvent> {
+        let targets_raw = request_selection(conn, win, atoms, atoms.targets, 64 * 1024)?;
+        let targets: Vec<Atom> = targets_raw
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        // Skip password manager secrets (KeePassXC / Bitwarden / KDE convention).
+        if targets.contains(&atoms.kde_secret) {
+            return None;
+        }
+
+        if targets.contains(&atoms.image_png)
+            && let Some(png) = request_selection(conn, win, atoms, atoms.image_png, MAX_IMAGE_BYTES)
+            && png.starts_with(b"\x89PNG")
+        {
+            return Some(ClipEvent::Image(png));
+        }
+
+        let text_target = if targets.contains(&atoms.utf8_string) {
+            Some(atoms.utf8_string)
+        } else if targets.contains(&atoms.string) {
+            Some(atoms.string)
+        } else {
+            None
+        }?;
+
+        let raw = request_selection(conn, win, atoms, text_target, MAX_TEXT_BYTES)?;
+        let text = String::from_utf8(raw).ok()?;
+        if text.trim().is_empty() {
+            return None;
+        }
+        Some(ClipEvent::Text(text))
+    }
+
+    fn request_selection(
+        conn: &RustConnection,
+        win: Window,
+        atoms: &Atoms,
+        target: Atom,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        let _ = conn.delete_property(win, atoms.property);
+        conn.convert_selection(win, atoms.clipboard, target, atoms.property, CURRENT_TIME)
+            .ok()?;
+        conn.flush().ok()?;
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match conn.poll_for_event().ok()? {
+                Some(Event::SelectionNotify(ev)) if ev.selection == atoms.clipboard => {
+                    if ev.property == x11rb::NONE {
+                        return None;
+                    }
+                    break;
+                }
+                Some(_) => continue,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+
+        let reply = conn
+            .get_property(
+                true,
+                win,
+                atoms.property,
+                AtomEnum::ANY,
+                0,
+                (max_bytes / 4) as u32,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+
+        if reply.type_ == atoms.incr {
+            let mut buf = Vec::new();
+            let mut chunk_deadline = Instant::now() + Duration::from_millis(800);
+            loop {
+                if Instant::now() >= chunk_deadline {
+                    return None;
+                }
+                match conn.poll_for_event().ok()? {
+                    Some(Event::PropertyNotify(ev))
+                        if ev.window == win
+                            && ev.atom == atoms.property
+                            && ev.state == Property::NEW_VALUE =>
+                    {
+                        let part = conn
+                            .get_property(
+                                true,
+                                win,
+                                atoms.property,
+                                AtomEnum::ANY,
+                                0,
+                                (max_bytes / 4) as u32,
+                            )
+                            .ok()?
+                            .reply()
+                            .ok()?;
+                        if part.value.is_empty() {
+                            return Some(buf);
+                        }
+                        if buf.len() + part.value.len() > max_bytes {
+                            return None;
+                        }
+                        buf.extend_from_slice(&part.value);
+                        chunk_deadline = Instant::now() + Duration::from_millis(800);
+                    }
+                    Some(_) => continue,
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
+
+        if reply.value.len() > max_bytes {
+            return None;
+        }
+        Some(reply.value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_links_code_and_plain_text() {
+        assert_eq!(
+            classify_text("https://github.com/wheelshed/flint"),
+            ClipKind::Link
+        );
+        assert_eq!(
+            classify_text("fn main() { println!(\"hi\"); }"),
+            ClipKind::Code
+        );
+        assert_eq!(classify_text("git log --oneline -n 20"), ClipKind::Code);
+        assert_eq!(classify_text("今天下午三点开会"), ClipKind::Text);
+    }
+
+    #[test]
+    fn deduplicates_and_preserves_pin_order() {
+        let mut store = ClipboardStore::from_items_for_test(Vec::new());
+        assert!(store.record_text("first note".into()));
+        assert!(store.record_text("https://example.com".into()));
+        let first_id = store
+            .items
+            .iter()
+            .find(|i| i.text == "first note")
+            .unwrap()
+            .id;
+        assert!(store.toggle_pin(first_id));
+        assert_eq!(store.items[0].text, "first note");
+        assert!(store.items[0].pinned);
+
+        // Re-copying an existing item deduplicates instead of creating a second row.
+        assert!(store.record_text("first note".into()));
+        assert_eq!(store.items.len(), 2);
+        assert!(store.items[0].pinned);
+    }
+}
