@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use cpui::Appearance;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_HOTKEY: &str = "alt-space";
@@ -13,11 +14,34 @@ pub enum UpdateMode {
     Auto,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl From<ThemeMode> for Appearance {
+    fn from(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::System => Appearance::System,
+            ThemeMode::Light => Appearance::Light,
+            ThemeMode::Dark => Appearance::Dark,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub hotkey: String,
     pub update_mode: UpdateMode,
+    pub theme: ThemeMode,
+    /// Optional explicit proxy URL (e.g. `http://127.0.0.1:7897` or `socks5h://127.0.0.1:1080`).
+    /// When empty, Flint automatically follows env vars and Linux desktop system proxy settings.
+    pub proxy: String,
 }
 
 impl Default for AppConfig {
@@ -25,6 +49,8 @@ impl Default for AppConfig {
         Self {
             hotkey: DEFAULT_HOTKEY.to_string(),
             update_mode: UpdateMode::Manual,
+            theme: ThemeMode::System,
+            proxy: String::new(),
         }
     }
 }

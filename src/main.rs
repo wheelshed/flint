@@ -2,18 +2,18 @@ mod apps;
 mod config;
 mod history;
 mod install;
+mod proxy;
 mod updater;
 
 use cpui::{
-    App, AppControl, Appearance, Color, CursorIcon, IconName, Key, Options, Shortcut, Style, Theme,
-    Ui, Window,
+    App, AppControl, Color, CursorIcon, IconName, Key, Options, Shortcut, Style, Theme, Ui, Window,
 };
 use cpui_desktop::{Acquired, Event, GlobalShortcuts, SingleInstance};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use apps::{AppEntry, load_apps};
-use config::{AppConfig, UpdateMode};
+use config::{AppConfig, ThemeMode, UpdateMode};
 use history::History;
 use install::{APP_ID, InstallKind};
 use updater::{CURRENT_VERSION, UpdateState, Updater};
@@ -38,6 +38,8 @@ enum HotkeyStatus {
     Unavailable,
 }
 
+/// Curated Light (Winc Day) & Dark (Winc Night) palettes with WCAG-AAA text contrast.
+#[derive(Clone, Copy)]
 struct Palette {
     bg: Color,
     surface: Color,
@@ -45,31 +47,73 @@ struct Palette {
     row_hover: Color,
     row_selected: Color,
     row_selected_border: Color,
-    badge_bg: Color,
-    badge_selected_bg: Color,
     border: Color,
+    text: Color,
     text_muted: Color,
     accent: Color,
     success: Color,
     danger: Color,
+    /// Soft tinted badge backgrounds & foregrounds (6 harmonious hues).
+    badge_tones: [(Color, Color); 6],
 }
 
 impl Palette {
     const DARK: Palette = Palette {
-        bg: Color::hex(0x141518),
-        surface: Color::hex(0x1a1c21),
-        footer: Color::hex(0x111215),
-        row_hover: Color::hex(0x1c1f26),
-        row_selected: Color::hex(0x252933),
-        row_selected_border: Color::hex(0x363c4a),
-        badge_bg: Color::hex(0x22252d),
-        badge_selected_bg: Color::hex(0x303644),
-        border: Color::hex(0x262932),
-        text_muted: Color::hex(0x848a96),
-        accent: Color::hex(0x60a5fa),
-        success: Color::hex(0x34d399),
-        danger: Color::hex(0xf87171),
+        bg: Color::hex(0x15171c),
+        surface: Color::hex(0x1b1e24),
+        footer: Color::hex(0x111317),
+        row_hover: Color::hex(0x1c2028),
+        row_selected: Color::hex(0x232935),
+        row_selected_border: Color::hex(0x374154),
+        border: Color::hex(0x272b35),
+        text: Color::hex(0xdce0e7),
+        text_muted: Color::hex(0x8d95a3),
+        accent: Color::hex(0x78aef2),
+        success: Color::hex(0x5fbfa0),
+        danger: Color::hex(0xf07f7f),
+        badge_tones: [
+            (Color::hex(0x1e2c42), Color::hex(0x7fb4f5)), // sky
+            (Color::hex(0x1c312c), Color::hex(0x63c9a9)), // mint
+            (Color::hex(0x2d243a), Color::hex(0xc196e0)), // violet
+            (Color::hex(0x34281d), Color::hex(0xe2b06f)), // amber
+            (Color::hex(0x362228), Color::hex(0xee8d9e)), // rose
+            (Color::hex(0x1d2e35), Color::hex(0x68cfd1)), // cyan
+        ],
     };
+
+    const LIGHT: Palette = Palette {
+        bg: Color::hex(0xfbfbfc),
+        surface: Color::hex(0xf3f4f7),
+        footer: Color::hex(0xf4f5f8),
+        row_hover: Color::hex(0xf0f2f6),
+        row_selected: Color::hex(0xe9f0fb),
+        row_selected_border: Color::hex(0xc6daf7),
+        border: Color::hex(0xe1e4ea),
+        text: Color::hex(0x20242b),
+        text_muted: Color::hex(0x5c6370),
+        accent: Color::hex(0x2b66d2),
+        success: Color::hex(0x16805f),
+        danger: Color::hex(0xc2373a),
+        badge_tones: [
+            (Color::hex(0xe2ecfc), Color::hex(0x255ec0)), // sky
+            (Color::hex(0xdff3ec), Color::hex(0x147557)), // mint
+            (Color::hex(0xeee7fa), Color::hex(0x6d3ea8)), // violet
+            (Color::hex(0xf8eedc), Color::hex(0x9a5d10)), // amber
+            (Color::hex(0xfbe6ea), Color::hex(0xb83652)), // rose
+            (Color::hex(0xdfeff4), Color::hex(0x0f6d7a)), // cyan
+        ],
+    };
+
+    fn for_dark(dark: bool) -> &'static Palette {
+        if dark { &Self::DARK } else { &Self::LIGHT }
+    }
+
+    fn badge_colors(&self, key: &str) -> (Color, Color) {
+        let hash = key.bytes().fold(0usize, |acc, b| {
+            acc.wrapping_mul(31).wrapping_add(b as usize)
+        });
+        self.badge_tones[hash % self.badge_tones.len()]
+    }
 }
 
 struct Launcher {
@@ -81,6 +125,8 @@ struct Launcher {
     autostart: bool,
     hotkey_draft: String,
     hotkey_error: Option<String>,
+    proxy_draft: String,
+    proxy_summary: Option<String>,
     updater: Updater,
     checked_on_boot: bool,
     pending_restart: Option<bool>,
@@ -123,6 +169,8 @@ impl Launcher {
         let apps = load_apps();
         let history = History::load();
         let hotkey_draft = config.hotkey.clone();
+        let proxy_draft = config.proxy.clone();
+        let proxy_summary = proxy::resolve(&config.proxy).summary;
 
         let mut launcher = Self {
             instance,
@@ -133,6 +181,8 @@ impl Launcher {
             autostart,
             hotkey_draft,
             hotkey_error: None,
+            proxy_draft,
+            proxy_summary,
             updater: Updater::new(install_kind),
             checked_on_boot: false,
             pending_restart: None,
@@ -164,6 +214,8 @@ impl Launcher {
         self.view = View::Settings;
         self.hotkey_draft = self.config.hotkey.clone();
         self.hotkey_error = None;
+        self.proxy_draft = self.config.proxy.clone();
+        self.proxy_summary = proxy::resolve(&self.config.proxy).summary;
         self.autostart = install::is_autostart_enabled();
     }
 
@@ -218,6 +270,14 @@ impl Launcher {
                 self.hotkey_error = Some("注册失败".into());
             }
         }
+    }
+
+    fn apply_proxy(&mut self, waker: cpui::Waker) {
+        self.config.proxy = self.proxy_draft.trim().to_string();
+        self.proxy_draft = self.config.proxy.clone();
+        self.config.save();
+        self.proxy_summary = proxy::resolve(&self.config.proxy).summary;
+        self.updater.start_check(self.config.proxy.clone(), waker);
     }
 
     fn reload_apps(&mut self) {
@@ -327,9 +387,9 @@ impl Launcher {
         let mut trigger_restart = false;
 
         // 1. Search bar
-        ui.container(Style::row().w_fill().px(14).py(10).gap(10).items_center())
+        ui.container(Style::row().w_fill().px(16).py(12).gap(10).items_center())
             .children(|ui| {
-                ui.icon(IconName::Search).size(16).text_color(p.text_muted);
+                ui.icon(IconName::Search).size(17).text_color(p.text_muted);
 
                 let input = ui
                     .text_input(&mut self.query)
@@ -345,6 +405,12 @@ impl Launcher {
                 }
                 if input.changed() {
                     self.refilter();
+                }
+
+                if !self.query.is_empty() {
+                    ui.text(format!("{}", self.results.len()))
+                        .text_sm()
+                        .text_color(p.text_muted);
                 }
 
                 if ui
@@ -372,22 +438,23 @@ impl Launcher {
                     .justify_center(),
             )
             .children(|ui| {
-                ui.text("无匹配应用").muted();
+                ui.text("无匹配应用").text_color(p.text_muted);
             });
         } else {
             ui.container(Style::column().w_fill().h_fill().px(8).py(6))
                 .children(|ui| {
                     let list_resp =
                         ui.list(self.results.len())
-                            .row_height(46)
+                            .row_height(50)
                             .fill()
                             .show(|ui, idx| {
                                 let app = &self.apps[self.results[idx]];
                                 let is_selected = idx == self.selected;
+                                let (badge_bg, badge_fg) = p.badge_colors(&app.id);
 
                                 let mut row_style = Style::row()
                                     .w_fill()
-                                    .h(42)
+                                    .h(44)
                                     .px(10)
                                     .gap(10)
                                     .rounded(8)
@@ -405,43 +472,48 @@ impl Launcher {
                                     .children_with_response(|ui| {
                                         ui.container(Style::row().gap(10).items_center().w_fill())
                                             .children(|ui| {
+                                                // Subtle left accent bar on active item
+                                                let mut bar_style =
+                                                    Style::row().w(3).h(20).rounded(2);
+                                                if is_selected {
+                                                    bar_style = bar_style.bg(p.accent);
+                                                }
+                                                ui.container(bar_style).children(|_| {});
+
+                                                // 28x28 softly tinted monogram / terminal badge
                                                 ui.container(
                                                     Style::row()
-                                                        .w(26)
-                                                        .h(26)
-                                                        .rounded(6)
+                                                        .w(28)
+                                                        .h(28)
+                                                        .rounded(7)
                                                         .items_center()
                                                         .justify_center()
-                                                        .bg(if is_selected {
-                                                            p.badge_selected_bg
-                                                        } else {
-                                                            p.badge_bg
-                                                        }),
+                                                        .bg(badge_bg),
                                                 )
                                                 .children(|ui| {
                                                     if app.terminal {
                                                         ui.icon(IconName::Terminal)
-                                                            .size(13)
-                                                            .text_color(p.text_muted);
+                                                            .size(14)
+                                                            .text_color(badge_fg);
                                                     } else {
                                                         let initial = app_initial(&app.name);
                                                         ui.text(initial)
                                                             .text_sm()
                                                             .font_semibold()
-                                                            .text_color(if is_selected {
-                                                                Color::hex(0xf3f4f6)
-                                                            } else {
-                                                                p.text_muted
-                                                            });
+                                                            .text_color(badge_fg);
                                                     }
                                                 });
 
+                                                // Title + subtitle
                                                 ui.container(Style::column().gap(1).w_fill())
                                                     .children(|ui| {
-                                                        ui.text(&app.name).font_medium().truncate();
+                                                        ui.text(&app.name)
+                                                            .font_medium()
+                                                            .text_color(p.text)
+                                                            .truncate();
                                                         ui.text(&app.subtitle)
                                                             .text_sm()
-                                                            .muted()
+                                                            .text_color(p.text_muted)
                                                             .truncate();
                                                     });
                                             });
@@ -472,7 +544,7 @@ impl Launcher {
             Style::row()
                 .w_fill()
                 .px(14)
-                .py(7)
+                .py(8)
                 .bg(p.footer)
                 .items_center()
                 .justify_between(),
@@ -490,7 +562,7 @@ impl Launcher {
                     ui.container(Style::row().gap(6).items_center())
                         .children(|ui| {
                             ui.spinner().size(12);
-                            ui.text("正在更新…").text_sm().muted();
+                            ui.text("正在更新…").text_sm().text_color(p.text_muted);
                         });
                 }
                 UpdateState::ReadyToRestart(ver) => {
@@ -502,8 +574,8 @@ impl Launcher {
                 _ => {
                     ui.container(Style::row().gap(6).items_center())
                         .children(|ui| {
-                            ui.icon(IconName::Flame).size(13).text_color(p.text_muted);
-                            ui.text("Flint").text_sm().muted();
+                            ui.icon(IconName::Flame).size(13).text_color(p.accent);
+                            ui.text("Flint").text_sm().text_color(p.text_muted);
                         });
                 }
             }
@@ -513,12 +585,12 @@ impl Launcher {
                     ui.container(Style::row().gap(5).items_center())
                         .children(|ui| {
                             ui.kbd("↵");
-                            ui.text("打开").text_sm().muted();
+                            ui.text("打开").text_sm().text_color(p.text_muted);
                         });
                     ui.container(Style::row().gap(5).items_center())
                         .children(|ui| {
                             ui.kbd("Ctrl+,");
-                            ui.text("设置").text_sm().muted();
+                            ui.text("设置").text_sm().text_color(p.text_muted);
                         });
                 });
         });
@@ -527,7 +599,8 @@ impl Launcher {
             self.open_settings();
         } else if trigger_update {
             if let UpdateState::Available(info) = self.updater.state.clone() {
-                self.updater.start_download(info, ui.waker());
+                self.updater
+                    .start_download(info, self.config.proxy.clone(), ui.waker());
             }
         } else if trigger_restart {
             self.pending_restart = Some(false);
@@ -546,18 +619,19 @@ impl Launcher {
         let mut go_back = false;
         let mut apply_preset: Option<String> = None;
         let mut apply_draft = false;
+        let mut apply_proxy = false;
         let mut check_now = false;
         let mut download_now = false;
         let mut restart_now = false;
         let mut reload_now = false;
         let mut quit_now = false;
 
-        // 1. Settings header
+        // 1. Header
         ui.container(
             Style::row()
                 .w_fill()
                 .px(14)
-                .py(10)
+                .py(11)
                 .items_center()
                 .justify_between(),
         )
@@ -575,18 +649,72 @@ impl Launcher {
                     {
                         go_back = true;
                     }
-                    ui.text("设置").font_semibold();
+                    ui.text("设置").font_semibold().text_color(p.text);
                 });
 
-            ui.text(format!("v{CURRENT_VERSION}")).text_sm().muted();
+            ui.text(format!("v{CURRENT_VERSION}"))
+                .text_sm()
+                .text_color(p.text_muted);
         });
 
         ui.separator();
 
-        // 2. Settings body
-        ui.container(Style::column().w_fill().h_fill().px(16).py(12).gap(10))
+        // 2. Scrollable settings body
+        ui.scroll()
+            .style(Style::column().w_fill().h_fill().px(16).py(12).gap(10))
             .children(|ui| {
-                // Card A: Global Hotkey
+                // Card 1: Appearance & Startup
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .p(12)
+                        .gap(10)
+                        .rounded(10)
+                        .bg(p.surface)
+                        .border(1, p.border),
+                )
+                .children(|ui| {
+                    ui.container(Style::row().w_fill().items_center().justify_between())
+                        .children(|ui| {
+                            let theme_icon = if ui.theme().is_dark() {
+                                IconName::Moon
+                            } else {
+                                IconName::Sun
+                            };
+                            ui.container(Style::row().gap(8).items_center())
+                                .children(|ui| {
+                                    ui.icon(theme_icon).size(15).text_color(p.text_muted);
+                                    ui.text("外观").font_medium().text_color(p.text);
+                                });
+                            let mut mode = self.config.theme;
+                            if ui.segmented(&mut mode).small().children(|s| {
+                                s.item(ThemeMode::System, "跟随系统");
+                                s.item(ThemeMode::Light, "浅色");
+                                s.item(ThemeMode::Dark, "深色");
+                            }) {
+                                self.config.theme = mode;
+                                self.config.save();
+                                ui.set_appearance(mode.into());
+                            }
+                        });
+
+                    ui.separator();
+
+                    ui.container(Style::row().w_fill().items_center().justify_between())
+                        .children(|ui| {
+                            ui.container(Style::row().gap(8).items_center())
+                                .children(|ui| {
+                                    ui.icon(IconName::Zap).size(15).text_color(p.text_muted);
+                                    ui.text("开机自启").font_medium().text_color(p.text);
+                                });
+
+                            if ui.switch(&mut self.autostart, "").response().changed() {
+                                install::set_autostart(self.autostart);
+                            }
+                        });
+                });
+
+                // Card 2: Global Hotkey
                 ui.container(
                     Style::column()
                         .w_fill()
@@ -604,13 +732,12 @@ impl Launcher {
                                     ui.icon(IconName::Keyboard)
                                         .size(15)
                                         .text_color(p.text_muted);
-                                    ui.text("全局快捷键").font_medium();
+                                    ui.text("全局快捷键").font_medium().text_color(p.text);
                                 });
 
                             ui.container(Style::row().gap(8).items_center())
                                 .children(|ui| {
-                                    let display = format_hotkey(&self.config.hotkey);
-                                    ui.kbd(display);
+                                    ui.kbd(format_hotkey(&self.config.hotkey));
                                     match self.hotkey_status {
                                         HotkeyStatus::Active => {
                                             ui.badge("已生效").success();
@@ -645,7 +772,7 @@ impl Launcher {
                         .children(|ui| {
                             let resp = ui
                                 .text_input(&mut self.hotkey_draft)
-                                .placeholder("自定义，如 alt-space / ctrl-shift-k")
+                                .placeholder("自定义，如 alt-space")
                                 .small()
                                 .w_fill()
                                 .response();
@@ -673,7 +800,7 @@ impl Launcher {
                     }
                 });
 
-                // Card B: Autostart & Updates
+                // Card 3: Updates & Proxy
                 ui.container(
                     Style::column()
                         .w_fill()
@@ -684,23 +811,6 @@ impl Launcher {
                         .border(1, p.border),
                 )
                 .children(|ui| {
-                    // Row 1: Autostart
-                    ui.container(Style::row().w_fill().items_center().justify_between())
-                        .children(|ui| {
-                            ui.container(Style::row().gap(8).items_center())
-                                .children(|ui| {
-                                    ui.icon(IconName::Zap).size(15).text_color(p.text_muted);
-                                    ui.text("开机自启").font_medium();
-                                });
-
-                            if ui.switch(&mut self.autostart, "").response().changed() {
-                                install::set_autostart(self.autostart);
-                            }
-                        });
-
-                    ui.separator();
-
-                    // Row 2: Update Mode
                     ui.container(Style::row().w_fill().items_center().justify_between())
                         .children(|ui| {
                             ui.container(Style::row().gap(8).items_center())
@@ -708,7 +818,7 @@ impl Launcher {
                                     ui.icon(IconName::Download)
                                         .size(15)
                                         .text_color(p.text_muted);
-                                    ui.text("更新方式").font_medium();
+                                    ui.text("更新").font_medium().text_color(p.text);
                                 });
 
                             if self.updater.kind == InstallKind::UserWritable {
@@ -723,28 +833,31 @@ impl Launcher {
                                         && let UpdateState::Available(info) =
                                             self.updater.state.clone()
                                     {
-                                        self.updater.start_download(info, ui.waker());
+                                        self.updater.start_download(
+                                            info,
+                                            self.config.proxy.clone(),
+                                            ui.waker(),
+                                        );
                                     }
                                 }
                             } else {
-                                ui.badge("RPM · 手动授权");
+                                ui.badge("RPM · 授权更新");
                             }
                         });
 
-                    // Row 3: Update Status & Action
                     ui.container(Style::row().w_fill().items_center().justify_between())
                         .children(|ui| {
                             match &self.updater.state {
                                 UpdateState::Idle => {
                                     ui.text(format!("当前 v{CURRENT_VERSION}"))
                                         .text_sm()
-                                        .muted();
+                                        .text_color(p.text_muted);
                                 }
                                 UpdateState::Checking => {
                                     ui.container(Style::row().gap(6).items_center()).children(
                                         |ui| {
                                             ui.spinner().size(12);
-                                            ui.text("检查中…").text_sm().muted();
+                                            ui.text("检查中…").text_sm().text_color(p.text_muted);
                                         },
                                     );
                                 }
@@ -752,12 +865,12 @@ impl Launcher {
                                     ui.container(Style::row().gap(6).items_center()).children(
                                         |ui| {
                                             ui.icon(IconName::Check).size(13).text_color(p.success);
-                                            ui.text("已是最新").text_sm().muted();
+                                            ui.text("已是最新").text_sm().text_color(p.text_muted);
                                         },
                                     );
                                 }
                                 UpdateState::Available(info) => {
-                                    ui.text(format!("发现新版本 v{}", info.version))
+                                    ui.text(format!("发现 v{}", info.version))
                                         .text_sm()
                                         .text_color(p.accent);
                                 }
@@ -765,7 +878,9 @@ impl Launcher {
                                     ui.container(Style::row().gap(6).items_center()).children(
                                         |ui| {
                                             ui.spinner().size(12);
-                                            ui.text(format!("正在更新 v{ver}…")).text_sm().muted();
+                                            ui.text(format!("正在更新 v{ver}…"))
+                                                .text_sm()
+                                                .text_color(p.text_muted);
                                         },
                                     );
                                 }
@@ -800,17 +915,47 @@ impl Launcher {
                                 }
                             }
                         });
+
+                    ui.separator();
+
+                    // Proxy row (auto-detected summary + optional custom override)
+                    ui.container(Style::row().w_fill().gap(8).items_center())
+                        .children(|ui| {
+                            let placeholder = self
+                                .proxy_summary
+                                .as_deref()
+                                .unwrap_or("代理（留空自动跟随系统）");
+                            let resp = ui
+                                .text_input(&mut self.proxy_draft)
+                                .placeholder(placeholder)
+                                .small()
+                                .w_fill()
+                                .response();
+                            if resp.submitted() {
+                                apply_proxy = true;
+                            }
+                            let unchanged = self.proxy_draft.trim() == self.config.proxy;
+                            if ui
+                                .button("保存")
+                                .small()
+                                .outline()
+                                .disabled(unchanged)
+                                .clicked()
+                            {
+                                apply_proxy = true;
+                            }
+                        });
                 });
             });
 
         ui.separator();
 
-        // 3. Settings footer
+        // 3. Footer
         ui.container(
             Style::row()
                 .w_fill()
                 .px(14)
-                .py(7)
+                .py(8)
                 .bg(p.footer)
                 .items_center()
                 .justify_between(),
@@ -836,7 +981,7 @@ impl Launcher {
             ui.container(Style::row().gap(5).items_center())
                 .children(|ui| {
                     ui.kbd("Esc");
-                    ui.text("返回").text_sm().muted();
+                    ui.text("返回").text_sm().text_color(p.text_muted);
                 });
         });
 
@@ -847,11 +992,15 @@ impl Launcher {
         } else if apply_draft {
             let draft = self.hotkey_draft.clone();
             self.apply_hotkey(&draft);
+        } else if apply_proxy {
+            self.apply_proxy(ui.waker());
         } else if check_now {
-            self.updater.start_check(ui.waker());
+            self.updater
+                .start_check(self.config.proxy.clone(), ui.waker());
         } else if download_now {
             if let UpdateState::Available(info) = self.updater.state.clone() {
-                self.updater.start_download(info, ui.waker());
+                self.updater
+                    .start_download(info, self.config.proxy.clone(), ui.waker());
             }
         } else if restart_now {
             self.pending_restart = Some(false);
@@ -871,12 +1020,13 @@ impl App for Launcher {
 
         if !self.checked_on_boot {
             self.checked_on_boot = true;
-            self.updater.start_check(waker.clone());
+            self.updater
+                .start_check(self.config.proxy.clone(), waker.clone());
         }
 
         let auto_mode =
             self.config.update_mode == UpdateMode::Auto && self.updater.supports_silent_auto();
-        self.updater.poll(auto_mode, &waker);
+        self.updater.poll(auto_mode, &self.config.proxy, &waker);
 
         if let Some(start_hidden) = self.pending_restart.take() {
             self.perform_restart(app, start_hidden);
@@ -957,7 +1107,7 @@ impl App for Launcher {
             }
         }
 
-        let p = &Palette::DARK;
+        let p = Palette::for_dark(ui.theme().is_dark());
         ui.container(
             Style::column()
                 .w_fill()
@@ -985,26 +1135,44 @@ fn format_hotkey(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
-fn flint_theme() -> Theme {
-    Theme::dark().with_accent(Palette::DARK.accent)
+fn flint_themes() -> (Theme, Theme) {
+    (
+        Theme::light().with_accent(Palette::LIGHT.accent),
+        Theme::dark().with_accent(Palette::DARK.accent),
+    )
 }
 
-fn window_options(start_hidden: bool) -> Options {
-    let theme = flint_theme();
+fn window_options(start_hidden: bool, theme_mode: ThemeMode) -> Options {
+    let (light, dark) = flint_themes();
     Options::new("Flint")
         .app_id(APP_ID)
-        .size(620, 440)
+        .size(640, 480)
         .centered()
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
         .visible(!start_hidden)
-        .appearance(Appearance::Dark)
-        .themes(theme, theme)
+        .appearance(theme_mode.into())
+        .themes(light, dark)
+}
+
+/// Workaround for `cpui 0.4.3`'s synchronous X11 XIM key forwarding bug under Fcitx,
+/// which swallows all keystrokes in `text_input`. Must run before any thread is spawned.
+#[cfg(target_os = "linux")]
+fn bypass_cpui_x11_xim_bug() {
+    let orig = std::env::var("XMODIFIERS").ok();
+    apps::save_original_xmodifiers(orig);
+    // SAFETY: called at the very start of `main` before spawning any threads.
+    unsafe {
+        std::env::set_var("XMODIFIERS", "@im=none");
+    }
 }
 
 fn main() -> Result<(), cpui::Error> {
+    #[cfg(target_os = "linux")]
+    bypass_cpui_x11_xim_bug();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("flint {CURRENT_VERSION}");
@@ -1034,6 +1202,7 @@ fn main() -> Result<(), cpui::Error> {
     };
 
     let config = AppConfig::load();
+    let theme_mode = config.theme;
     let shortcuts = match GlobalShortcuts::new(APP_ID) {
         Ok(gs) => Some(gs),
         Err(err) => {
@@ -1043,7 +1212,77 @@ fn main() -> Result<(), cpui::Error> {
     };
 
     cpui::run(
-        window_options(start_hidden),
+        window_options(start_hidden, theme_mode),
         Launcher::new(instance, shortcuts, config),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{Context, Input, Offscreen};
+
+    #[test]
+    fn search_input_accepts_typing_and_filters() {
+        let demo_apps = vec![
+            AppEntry {
+                id: "google-chrome".into(),
+                name: "Google Chrome".into(),
+                subtitle: "Web Browser".into(),
+                exec: vec!["google-chrome".into()],
+                terminal: false,
+                search_key: "Google Chrome google-chrome Web Browser".into(),
+            },
+            AppEntry {
+                id: "wechat".into(),
+                name: "微信 WeChat".into(),
+                subtitle: "即时通讯".into(),
+                exec: vec!["wechat".into()],
+                terminal: false,
+                search_key: "微信 WeChat weixin wx wechat".into(),
+            },
+        ];
+
+        let mut app = Launcher {
+            instance: None,
+            shortcuts: None,
+            registered_hotkey: None,
+            hotkey_status: HotkeyStatus::Active,
+            config: AppConfig::default(),
+            autostart: false,
+            hotkey_draft: "alt-space".into(),
+            hotkey_error: None,
+            proxy_draft: String::new(),
+            proxy_summary: None,
+            updater: Updater::new(InstallKind::UserWritable),
+            checked_on_boot: true,
+            pending_restart: None,
+            view: View::Search,
+            apps: demo_apps,
+            history: History::default(),
+            matcher: Matcher::new(Config::DEFAULT),
+            query: String::new(),
+            results: vec![0, 1],
+            selected: 0,
+            need_focus: true,
+            need_scroll: false,
+            was_focused: false,
+        };
+
+        let mut target = Offscreen::new(640.0, 480.0, 1.0).expect("offscreen");
+        let (light, dark) = flint_themes();
+        let mut ctx = Context::new(dark);
+        ctx.set_themes(light, dark);
+        ctx.set_window_focused(true);
+
+        // First frame focuses the search text_input
+        ctx.frame(&mut target, &mut app);
+        // Second frame delivers typed text "wx"
+        ctx.input = Input::default();
+        ctx.input.text.push_str("wx");
+        ctx.frame(&mut target, &mut app);
+
+        assert_eq!(app.query, "wx");
+        assert_eq!(app.results, vec![1]);
+    }
 }

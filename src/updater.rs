@@ -7,6 +7,7 @@ use cpui::Waker;
 use serde::Deserialize;
 
 use crate::install::InstallKind;
+use crate::proxy::{self, ProxyConfig};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/wheelshed/flint/releases/latest";
@@ -60,7 +61,7 @@ impl Updater {
         self.kind == InstallKind::UserWritable
     }
 
-    pub fn start_check(&mut self, waker: Waker) {
+    pub fn start_check(&mut self, custom_proxy: String, waker: Waker) {
         if matches!(
             self.state,
             UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::ReadyToRestart(_)
@@ -70,13 +71,14 @@ impl Updater {
         self.state = UpdateState::Checking;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = fetch_latest_release();
+            let proxy_cfg = proxy::resolve(&custom_proxy);
+            let res = fetch_latest_release(&proxy_cfg);
             let _ = tx.send(UpdateMsg::Checked(res));
             waker.wake();
         });
     }
 
-    pub fn start_download(&mut self, info: ReleaseInfo, waker: Waker) {
+    pub fn start_download(&mut self, info: ReleaseInfo, custom_proxy: String, waker: Waker) {
         if matches!(
             self.state,
             UpdateState::Downloading(_) | UpdateState::ReadyToRestart(_)
@@ -88,23 +90,24 @@ impl Updater {
         self.state = UpdateState::Downloading(version);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            let proxy_cfg = proxy::resolve(&custom_proxy);
             let res = match kind {
-                InstallKind::UserWritable => download_and_replace_tarball(&info),
-                InstallKind::SystemPackage => download_and_install_rpm(&info),
+                InstallKind::UserWritable => download_and_replace_tarball(&info, &proxy_cfg),
+                InstallKind::SystemPackage => download_and_install_rpm(&info, &proxy_cfg),
             };
             let _ = tx.send(UpdateMsg::Installed(res));
             waker.wake();
         });
     }
 
-    pub fn poll(&mut self, auto_download: bool, waker: &Waker) -> bool {
+    pub fn poll(&mut self, auto_download: bool, custom_proxy: &str, waker: &Waker) -> bool {
         let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
                 UpdateMsg::Checked(Ok(Some(info))) => {
                     if auto_download && self.supports_silent_auto() {
-                        self.start_download(info, waker.clone());
+                        self.start_download(info, custom_proxy.to_string(), waker.clone());
                     } else {
                         self.state = UpdateState::Available(info);
                     }
@@ -139,14 +142,16 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    let output = Command::new("curl")
+fn fetch_latest_release(proxy_cfg: &ProxyConfig) -> Result<Option<ReleaseInfo>, String> {
+    let mut cmd = Command::new("curl");
+    proxy_cfg.apply_to(&mut cmd);
+    let output = cmd
         .args([
             "-fsSL",
             "--connect-timeout",
-            "6",
+            "8",
             "--max-time",
-            "15",
+            "20",
             "-H",
             "Accept: application/vnd.github+json",
             "-H",
@@ -157,7 +162,7 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
         .map_err(|_| "未找到 curl".to_string())?;
 
     if !output.status.success() {
-        return Err("无法连接 GitHub".to_string());
+        return Err(describe_curl_error(output.status.code()));
     }
 
     let release: GhRelease =
@@ -192,7 +197,10 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
     }))
 }
 
-fn download_and_replace_tarball(info: &ReleaseInfo) -> Result<String, String> {
+fn download_and_replace_tarball(
+    info: &ReleaseInfo,
+    proxy_cfg: &ProxyConfig,
+) -> Result<String, String> {
     let tarball_url = info
         .tarball_url
         .as_deref()
@@ -208,11 +216,11 @@ fn download_and_replace_tarball(info: &ReleaseInfo) -> Result<String, String> {
 
     let result = (|| -> Result<String, String> {
         let tar_path = tmp_dir.join(ASSET_TARBALL);
-        curl_download(tarball_url, &tar_path)?;
+        curl_download(tarball_url, &tar_path, proxy_cfg)?;
 
         if let Some(sha_url) = &info.sha256_url {
             let sha_path = tmp_dir.join(ASSET_SHA256);
-            curl_download(sha_url, &sha_path)?;
+            curl_download(sha_url, &sha_path, proxy_cfg)?;
             verify_sha256(&tmp_dir, &sha_path)?;
         }
 
@@ -251,7 +259,7 @@ fn download_and_replace_tarball(info: &ReleaseInfo) -> Result<String, String> {
     result
 }
 
-fn download_and_install_rpm(info: &ReleaseInfo) -> Result<String, String> {
+fn download_and_install_rpm(info: &ReleaseInfo, proxy_cfg: &ProxyConfig) -> Result<String, String> {
     let rpm_url = info
         .rpm_url
         .as_deref()
@@ -263,7 +271,7 @@ fn download_and_install_rpm(info: &ReleaseInfo) -> Result<String, String> {
 
     let result = (|| -> Result<String, String> {
         let rpm_path = tmp_dir.join(ASSET_RPM);
-        curl_download(rpm_url, &rpm_path)?;
+        curl_download(rpm_url, &rpm_path, proxy_cfg)?;
 
         let rpm_str = rpm_path.to_str().unwrap_or_default();
         let status = Command::new("pkexec")
@@ -286,12 +294,14 @@ fn download_and_install_rpm(info: &ReleaseInfo) -> Result<String, String> {
     result
 }
 
-fn curl_download(url: &str, dest: &Path) -> Result<(), String> {
-    let status = Command::new("curl")
+fn curl_download(url: &str, dest: &Path, proxy_cfg: &ProxyConfig) -> Result<(), String> {
+    let mut cmd = Command::new("curl");
+    proxy_cfg.apply_to(&mut cmd);
+    let status = cmd
         .args([
             "-fsSL",
             "--connect-timeout",
-            "8",
+            "10",
             "--max-time",
             "120",
             "-o",
@@ -302,9 +312,22 @@ fn curl_download(url: &str, dest: &Path) -> Result<(), String> {
         .map_err(|_| "下载失败".to_string())?;
 
     if !status.success() {
-        return Err("下载失败".to_string());
+        return Err(describe_curl_error(status.code()));
     }
     Ok(())
+}
+
+fn describe_curl_error(code: Option<i32>) -> String {
+    match code {
+        Some(5) => "无法解析代理".into(),
+        Some(6) => "无法解析域名".into(),
+        Some(7) => "连接失败（请检查代理）".into(),
+        Some(22) => "GitHub 请求受限".into(),
+        Some(28) => "连接超时".into(),
+        Some(35 | 60) => "TLS 证书错误".into(),
+        Some(56) => "代理连接中断".into(),
+        _ => "无法连接 GitHub".into(),
+    }
 }
 
 fn verify_sha256(dir: &Path, sha_file: &Path) -> Result<(), String> {

@@ -1,8 +1,31 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use pinyin::ToPinyin;
+
+static ORIG_XMODIFIERS: OnceLock<Option<String>> = OnceLock::new();
+
+/// Saves original `XMODIFIERS` before Flint disables XIM for itself so child apps
+/// launched by Flint keep full input-method support (e.g. Fcitx).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn save_original_xmodifiers(val: Option<String>) {
+    let _ = ORIG_XMODIFIERS.set(val);
+}
+
+fn restore_child_env(cmd: &mut Command) {
+    if let Some(orig) = ORIG_XMODIFIERS.get() {
+        match orig {
+            Some(val) => {
+                cmd.env("XMODIFIERS", val);
+            }
+            None => {
+                cmd.env_remove("XMODIFIERS");
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AppEntry {
@@ -26,7 +49,9 @@ impl AppEntry {
             return;
         }
 
-        let _ = Command::new(program)
+        let mut cmd = Command::new(program);
+        restore_child_env(&mut cmd);
+        let _ = cmd
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -99,7 +124,6 @@ pub fn load_apps() -> Vec<AppEntry> {
     apps
 }
 
-/// Returns `(full_pinyin, initials)` for any Chinese characters in `input`.
 fn extract_pinyin(input: &str) -> (String, String) {
     let mut full = String::new();
     let mut initials = String::new();
@@ -131,7 +155,9 @@ fn launch_in_terminal(program: &str, args: &[String]) {
         } else {
             "-e"
         };
-        let spawned = Command::new(&term)
+        let mut cmd = Command::new(&term);
+        restore_child_env(&mut cmd);
+        let spawned = cmd
             .arg(flag)
             .arg(program)
             .args(args)
