@@ -7,6 +7,8 @@ mod proxy;
 mod updater;
 mod x11_windows;
 
+use std::collections::HashMap;
+
 use cpui::{
     App, AppControl, Bitmap, Color, CursorIcon, FontSet, FontSpec, Gradient, IconName, Key,
     Options, Scrollbar, Shortcut, Style, Theme, Ui, Window,
@@ -30,13 +32,19 @@ const ICON_PNG: &[u8] = include_bytes!("../assets/flint-64.png");
 const PANEL_W: f32 = 750.0;
 const PANEL_H: f32 = 460.0;
 const HEADER_H: f32 = 56.0;
-const FOOTER_H: f32 = 44.0;
+/// Leaves 366px for the list (9 * 38 = 342px + 24px peek of row 10, Switchblade `design.blood`).
+const FOOTER_H: f32 = 38.0;
 const INSET_OUTER: f32 = 12.0;
 const PAD_INNER: f32 = 7.0;
 const SPINE_X: f32 = INSET_OUTER + PAD_INNER; // 19px optical spine
 const ROW_SLOT_H: f32 = 38.0;
 const ROW_PILL_H: f32 = 36.0;
 const ROW_ICON_SIZE: f32 = 22.0;
+/// Switchblade `src/input/scroll.blood`: 22pt top fade, short bottom fade so the peeking row stays legible.
+const SCROLL_FADE_TOP: f32 = 22.0;
+const SCROLL_FADE_BOT: f32 = 22.0;
+/// Tinycast `HoverArming.swift`: deliberate pointer movement threshold in logical pixels.
+const HOVER_ARM_SLOP: f32 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -154,7 +162,7 @@ struct Launcher {
     apps: Vec<AppEntry>,
     icons: icons::IconLoader,
     icons_requested: bool,
-    open_windows: Vec<x11_windows::OpenWindow>,
+    running_xids: HashMap<String, u32>,
     history: History,
     matcher: Matcher,
     query: String,
@@ -163,6 +171,9 @@ struct Launcher {
     need_focus: bool,
     need_scroll: bool,
     need_place: bool,
+    last_auto_pos: Option<(f32, f32)>,
+    hover_armed: bool,
+    hover_anchor: Option<(f32, f32)>,
     was_focused: bool,
 }
 
@@ -191,7 +202,6 @@ impl Launcher {
         let install_kind = install::detect_install_kind();
         let autostart = install::is_autostart_enabled();
         let apps = load_apps();
-        let open_windows = x11_windows::list_open_windows();
         let history = History::load();
         let hotkey_draft = config.hotkey.clone();
         let proxy_draft = config.proxy.clone();
@@ -217,7 +227,7 @@ impl Launcher {
             apps,
             icons: icons::IconLoader::new(),
             icons_requested: false,
-            open_windows,
+            running_xids: HashMap::new(),
             history,
             matcher: Matcher::new(Config::DEFAULT),
             query: String::new(),
@@ -226,26 +236,42 @@ impl Launcher {
             need_focus: true,
             need_scroll: false,
             need_place: true,
+            last_auto_pos: None,
+            hover_armed: true,
+            hover_anchor: None,
             was_focused: false,
         };
+        launcher.refresh_running_windows();
         launcher.refilter();
         launcher
+    }
+
+    fn refresh_running_windows(&mut self) {
+        let windows = x11_windows::list_open_windows();
+        self.running_xids.clear();
+        for app in &self.apps {
+            if let Some(xid) = x11_windows::find_matching_window(&windows, app) {
+                self.running_xids.insert(app.id.clone(), xid);
+            }
+        }
     }
 
     fn prepare_show(&mut self) {
         self.view = View::Search;
         self.query.clear();
-        self.open_windows = x11_windows::list_open_windows();
+        self.refresh_running_windows();
         self.refilter();
         self.need_focus = true;
         self.need_scroll = true;
         self.need_place = true;
+        self.hover_armed = false;
+        self.hover_anchor = None;
         self.was_focused = false;
     }
 
     /// Places the launcher horizontally centered in the upper third of the active monitor's
-    /// work area (Switchblade `panel_placement.h`: `min(free_y * 0.40, work_h * 0.22)`,
-    /// Tinycast `Theme.swift`: `paletteTopMarginFraction = 0.18`).
+    /// work area, preserving user-dragged positions that remain on screen
+    /// (Switchblade `panel_placement.h:15-21`, Tinycast `PalettePlacement.swift`).
     fn place_window(&mut self, ui: &mut Ui<'_>) {
         if !std::mem::take(&mut self.need_place) {
             return;
@@ -256,10 +282,55 @@ impl Launcher {
         let work = monitor.work_area;
         let free_x = (work.w - PANEL_W).max(0.0);
         let free_y = (work.h - PANEL_H).max(0.0);
-        let x = work.x + (free_x / 2.0).round();
-        let top_gap = (free_y * 0.40).min(work.h * 0.20).round();
-        let y = work.y + top_gap;
-        ui.set_window_position(x, y);
+        let auto_x = work.x + (free_x / 2.0).round();
+        let auto_y = work.y + (free_y * 0.40).min(work.h * 0.20).round();
+
+        if let (Some((prev_x, prev_y)), Some((cur_x, cur_y))) =
+            (self.last_auto_pos, ui.window_position())
+        {
+            let moved = (cur_x - prev_x).abs() > 1.0 || (cur_y - prev_y).abs() > 1.0;
+            let cx = cur_x + PANEL_W * 0.5;
+            let cy = cur_y + PANEL_H * 0.5;
+            let in_work =
+                cx >= work.x && cx <= work.x + work.w && cy >= work.y && cy <= work.y + work.h;
+            if moved && in_work {
+                let clamped_x = cur_x.clamp(work.x, work.x + free_x);
+                let clamped_y = cur_y.clamp(work.y, work.y + free_y);
+                if (clamped_x - cur_x).abs() > 0.5 || (clamped_y - cur_y).abs() > 0.5 {
+                    ui.set_window_position(clamped_x, clamped_y);
+                }
+                return;
+            }
+        }
+
+        self.last_auto_pos = Some((auto_x, auto_y));
+        ui.set_window_position(auto_x, auto_y);
+    }
+
+    /// Tinycast `HoverArming.swift` + `ArmedHover.swift`: re-arm row hover only after
+    /// deliberate pointer motion (> 3 logical px) so keyboard navigation never clashes with
+    /// a stationary cursor sitting over the list.
+    fn update_hover_arming(&mut self, pointer: Option<(f32, f32)>) {
+        let Some(pos) = pointer else {
+            return;
+        };
+        if self.hover_armed {
+            return;
+        }
+        match self.hover_anchor {
+            None => self.hover_anchor = Some(pos),
+            Some((ax, ay)) => {
+                if (pos.0 - ax).hypot(pos.1 - ay) > HOVER_ARM_SLOP {
+                    self.hover_armed = true;
+                    self.hover_anchor = None;
+                }
+            }
+        }
+    }
+
+    fn disarm_hover(&mut self, pointer: Option<(f32, f32)>) {
+        self.hover_armed = false;
+        self.hover_anchor = pointer;
     }
 
     fn open_settings(&mut self) {
@@ -336,6 +407,7 @@ impl Launcher {
         self.apps = load_apps();
         self.icons.cache.clear();
         self.icons_requested = false;
+        self.refresh_running_windows();
         self.refilter();
     }
 
@@ -406,7 +478,10 @@ impl Launcher {
             let app = &self.apps[app_idx];
             self.history.record(&app.id);
             let activated = !force_new
-                && x11_windows::find_matching_window(&self.open_windows, app)
+                && self
+                    .running_xids
+                    .get(&app.id)
+                    .copied()
                     .is_some_and(x11_windows::activate_window);
             if !activated {
                 app.launch();
@@ -423,12 +498,17 @@ impl Launcher {
     }
 
     fn ui_search(&mut self, ui: &mut Ui<'_>, p: &Palette) {
+        let pointer = ui.input().pointer;
+        self.update_hover_arming(pointer);
+
         let move_down = ui.take_key(Key::Down)
             || ui.shortcut_pressed(Shortcut::new('j').ctrl())
             || ui.shortcut_pressed(Shortcut::new('n').ctrl());
         let move_up = ui.take_key(Key::Up)
             || ui.shortcut_pressed(Shortcut::new('k').ctrl())
             || ui.shortcut_pressed(Shortcut::new('p').ctrl());
+        let page_down = ui.take_key(Key::PageDown);
+        let page_up = ui.take_key(Key::PageUp);
         let shift_held = ui.input().shift;
         let submit = ui.take_key(Key::Enter);
         let escape = ui.take_key(Key::Escape);
@@ -436,8 +516,16 @@ impl Launcher {
 
         if move_down {
             self.move_selection(1);
+            self.disarm_hover(pointer);
         } else if move_up {
             self.move_selection(-1);
+            self.disarm_hover(pointer);
+        } else if page_down {
+            self.move_selection(8);
+            self.disarm_hover(pointer);
+        } else if page_up {
+            self.move_selection(-8);
+            self.disarm_hover(pointer);
         }
 
         if escape {
@@ -472,6 +560,7 @@ impl Launcher {
                 .gap(10)
                 .items_center(),
         )
+        .drag_window()
         .children(|ui| {
             ui.container(
                 Style::row()
@@ -534,9 +623,8 @@ impl Launcher {
                         .show(|ui, idx| {
                             let app = &self.apps[self.results[idx]];
                             let is_selected = idx == self.selected;
-                            let is_running =
-                                x11_windows::find_matching_window(&self.open_windows, app)
-                                    .is_some();
+                            let is_running = self.running_xids.contains_key(&app.id);
+                            let hover_armed = self.hover_armed;
                             let (badge_bg, badge_fg) = p.badge_colors(&app.id);
 
                             let row_style = Style::row()
@@ -549,17 +637,22 @@ impl Launcher {
                                 .justify_between()
                                 .bg(if is_selected { p.row_selected } else { p.bg });
 
-                            let (_, resp) = ui
-                                .container(Style::row().w_fill().h(ROW_SLOT_H).items_center())
-                                .children(|ui| {
-                                    ui.container(row_style)
-                                        .hover(|s| if is_selected { s } else { s.bg(p.row_hover) })
-                                        .children_with_response(|ui| {
-                                            ui.container(
-                                                Style::row().gap(10).items_center().w_fill(),
-                                            )
-                                            .children(
-                                                |ui| {
+                            let (_, resp) =
+                                ui.container(Style::row().w_fill().h(ROW_SLOT_H).items_center())
+                                    .children(|ui| {
+                                        ui.container(row_style)
+                                            .hover(|s| {
+                                                if is_selected || !hover_armed {
+                                                    s
+                                                } else {
+                                                    s.bg(p.row_hover)
+                                                }
+                                            })
+                                            .children_with_response(|ui| {
+                                                ui.container(
+                                                    Style::row().gap(10).items_center().w_fill(),
+                                                )
+                                                .children(|ui| {
                                                     // Icon vertically dead-center; running dot anchored cleanly below
                                                     ui.container(
                                                         Style::row()
@@ -635,10 +728,9 @@ impl Launcher {
                                                             .text_color(p.text_dim)
                                                             .truncate();
                                                     });
-                                                },
-                                            );
-                                        })
-                                });
+                                                });
+                                            })
+                                    });
 
                             if resp.hovered() {
                                 ui.set_cursor(CursorIcon::Pointer);
@@ -653,6 +745,8 @@ impl Launcher {
                     }
 
                     // Pointer-transparent fade masks when more rows exist above/below
+                    // (Switchblade `src/input/scroll.blood`: short bottom feather so the peeking
+                    // next row stays clearly readable instead of being erased).
                     let (has_above, has_below) = match ui.scroll_metrics(&list_resp) {
                         Some(m) => (m.offset > 2.0, m.offset < m.max_offset() - 2.0),
                         None => (false, self.results.len() > 9),
@@ -664,7 +758,7 @@ impl Launcher {
                                 .left(0)
                                 .right(0)
                                 .top(0)
-                                .h(18)
+                                .h(SCROLL_FADE_TOP)
                                 .bg_gradient(Gradient::linear(180.0, p.bg, p.bg.alpha(0.0))),
                         )
                         .children(|_| {});
@@ -676,12 +770,8 @@ impl Launcher {
                                 .left(0)
                                 .right(0)
                                 .bottom(0)
-                                .h(34)
-                                .bg_gradient(
-                                    Gradient::linear(180.0, p.bg.alpha(0.0), p.bg)
-                                        .via(p.bg.alpha(0.8))
-                                        .via_at(0.65),
-                                ),
+                                .h(SCROLL_FADE_BOT)
+                                .bg_gradient(Gradient::linear(180.0, p.bg.alpha(0.0), p.bg)),
                         )
                         .children(|_| {});
                     }
@@ -732,9 +822,7 @@ impl Launcher {
                 .results
                 .get(self.selected)
                 .and_then(|&i| self.apps.get(i))
-                .is_some_and(|app| {
-                    x11_windows::find_matching_window(&self.open_windows, app).is_some()
-                });
+                .is_some_and(|app| self.running_xids.contains_key(&app.id));
 
             ui.container(Style::row().gap(4).items_center())
                 .children(|ui| {
@@ -773,6 +861,7 @@ impl Launcher {
             self.back_to_search();
             return;
         }
+        let edit_cmd = capture_input_edit_cmd(ui);
 
         let mut go_back = false;
         let mut apply_draft = false;
@@ -792,6 +881,7 @@ impl Launcher {
                 .items_center()
                 .justify_between(),
         )
+        .drag_window()
         .children(|ui| {
             let (_, back_resp) = ui
                 .container(
@@ -879,6 +969,16 @@ impl Launcher {
                                             .small()
                                             .w(150)
                                             .response();
+                                        if resp.focused()
+                                            && let Some(cmd) = edit_cmd
+                                        {
+                                            apply_input_edit_cmd(
+                                                ui,
+                                                &resp,
+                                                &mut self.hotkey_draft,
+                                                cmd,
+                                            );
+                                        }
                                         if resp.submitted() {
                                             apply_draft = true;
                                         }
@@ -1069,6 +1169,16 @@ impl Launcher {
                                             .small()
                                             .w(240)
                                             .response();
+                                        if resp.focused()
+                                            && let Some(cmd) = edit_cmd
+                                        {
+                                            apply_input_edit_cmd(
+                                                ui,
+                                                &resp,
+                                                &mut self.proxy_draft,
+                                                cmd,
+                                            );
+                                        }
                                         if resp.submitted() {
                                             apply_proxy = true;
                                         }
@@ -1263,7 +1373,9 @@ impl App for Launcher {
         self.place_window(ui);
 
         let focused = ui.window_focused();
-        if self.was_focused && !focused {
+        // Auto-hide on focus loss only in Search view (Tinycast `PaletteWindowController.swift`),
+        // so Settings stays open when switching out to copy proxy settings or during pkexec prompts.
+        if self.view == View::Search && self.was_focused && !focused {
             self.was_focused = false;
             ui.hide_window();
             if self.config.update_mode == UpdateMode::Auto
@@ -1728,7 +1840,7 @@ mod tests {
             apps: demo_apps,
             icons: icons::IconLoader::new(),
             icons_requested: true,
-            open_windows: Vec::new(),
+            running_xids: HashMap::new(),
             history: History::default(),
             matcher: Matcher::new(Config::DEFAULT),
             query: String::new(),
@@ -1737,6 +1849,9 @@ mod tests {
             need_focus: true,
             need_scroll: false,
             need_place: false,
+            last_auto_pos: None,
+            hover_armed: true,
+            hover_anchor: None,
             was_focused: false,
         };
 
@@ -1784,7 +1899,7 @@ mod tests {
             apps: Vec::new(),
             icons: icons::IconLoader::new(),
             icons_requested: true,
-            open_windows: Vec::new(),
+            running_xids: HashMap::new(),
             history: History::default(),
             matcher: Matcher::new(Config::DEFAULT),
             query: "google chrome".into(),
@@ -1793,6 +1908,9 @@ mod tests {
             need_focus: true,
             need_scroll: false,
             need_place: false,
+            last_auto_pos: None,
+            hover_armed: true,
+            hover_anchor: None,
             was_focused: false,
         };
 

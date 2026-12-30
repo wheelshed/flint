@@ -81,7 +81,10 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(content) = toml::to_string_pretty(self) {
-            let _ = fs::write(path, content);
+            let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+            if fs::write(&tmp, content).is_ok() && fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 }

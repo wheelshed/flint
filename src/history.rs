@@ -60,7 +60,12 @@ impl History {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(&self.entries) {
-            let _ = fs::write(&self.path, json);
+            let tmp = self
+                .path
+                .with_extension(format!("json.tmp.{}", std::process::id()));
+            if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &self.path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 }

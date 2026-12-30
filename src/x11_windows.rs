@@ -107,14 +107,18 @@ pub fn list_open_windows() -> Vec<OpenWindow> {
         return Vec::new();
     };
 
-    let mut result = Vec::new();
-    for xid in client_ids {
-        let Ok(cls_cookie) =
+    // Pipeline all WM_CLASS property requests in a single X11 round-trip instead of N serial RTTs.
+    let cookies: Vec<_> = client_ids
+        .filter_map(|xid| {
             conn.get_property(false, xid, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 1024)
-        else {
-            continue;
-        };
-        let Ok(cls_reply) = cls_cookie.reply() else {
+                .ok()
+                .map(|cookie| (xid, cookie))
+        })
+        .collect();
+
+    let mut result = Vec::with_capacity(cookies.len());
+    for (xid, cookie) in cookies {
+        let Ok(cls_reply) = cookie.reply() else {
             continue;
         };
         let wm_class: Vec<String> = cls_reply

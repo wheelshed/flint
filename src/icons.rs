@@ -29,8 +29,8 @@ impl IconLoader {
         }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let themes = detect_icon_themes();
-            let roots = icon_roots();
+            let (roots, pixmaps) = icon_roots();
+            let themes = detect_icon_themes(&roots);
             let mut decoded: HashMap<String, Option<Bitmap>> = HashMap::new();
             let mut loaded_any = false;
 
@@ -38,7 +38,8 @@ impl IconLoader {
                 let bmp = decoded
                     .entry(icon_name.clone())
                     .or_insert_with(|| {
-                        resolve_icon_path(&icon_name, &roots, &themes).and_then(|p| decode_icon(&p))
+                        resolve_icon_path(&icon_name, &roots, &pixmaps, &themes)
+                            .and_then(|p| decode_icon(&p))
                     })
                     .clone();
 
@@ -68,23 +69,71 @@ impl IconLoader {
     }
 }
 
-fn icon_roots() -> Vec<PathBuf> {
+/// Icon search roots following Switchblade (`libs/gui2/linux/icon_linux.c`).
+fn icon_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut roots = Vec::new();
+    let mut pixmaps = Vec::new();
+
+    let add_dir = |list: &mut Vec<PathBuf>, dir: PathBuf| {
+        if dir.is_dir() && !list.contains(&dir) {
+            list.push(dir);
+        }
+    };
+
     if let Some(data_dir) = dirs::data_local_dir() {
-        roots.push(data_dir.join("icons"));
+        add_dir(&mut roots, data_dir.join("icons"));
+        add_dir(&mut pixmaps, data_dir.join("pixmaps"));
     }
     if let Some(home) = dirs::home_dir() {
-        roots.push(home.join(".icons"));
+        add_dir(&mut roots, home.join(".icons"));
+        add_dir(
+            &mut roots,
+            home.join(".local/share/flatpak/exports/share/icons"),
+        );
     }
-    roots.push(PathBuf::from("/usr/local/share/icons"));
-    roots.push(PathBuf::from("/usr/share/icons"));
-    roots
+    let xdg_dirs =
+        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    for entry in xdg_dirs.split(':').filter(|s| !s.is_empty()) {
+        let base = Path::new(entry);
+        add_dir(&mut roots, base.join("icons"));
+        add_dir(&mut pixmaps, base.join("pixmaps"));
+    }
+    add_dir(&mut roots, PathBuf::from("/usr/share/icons"));
+    add_dir(
+        &mut roots,
+        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+    );
+    add_dir(&mut pixmaps, PathBuf::from("/usr/share/pixmaps"));
+    (roots, pixmaps)
 }
 
-fn detect_icon_themes() -> Vec<String> {
+/// Discovers active and installed icon themes matching Switchblade (`icon_linux.c`):
+/// GTK 4/3 `settings.ini`, KDE `kdeglobals`, GNOME `gsettings`, common defaults,
+/// plus any installed theme directory containing `index.theme`.
+fn detect_icon_themes(roots: &[PathBuf]) -> Vec<String> {
     let mut themes: Vec<String> = Vec::new();
+    let mut push_theme = |name: &str| {
+        let name = name.trim();
+        if !name.is_empty()
+            && themes.len() < 32
+            && !themes.iter().any(|t| t.eq_ignore_ascii_case(name))
+        {
+            themes.push(name.to_string());
+        }
+    };
+
     #[cfg(target_os = "linux")]
     {
+        if let Some(cfg_dir) = dirs::config_dir() {
+            for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+                if let Some(name) = read_gtk_icon_theme(&cfg_dir.join(rel)) {
+                    push_theme(&name);
+                }
+            }
+            if let Some(name) = read_kde_icon_theme(&cfg_dir.join("kdeglobals")) {
+                push_theme(&name);
+            }
+        }
         if let Ok(out) = std::process::Command::new("gsettings")
             .args(["get", "org.gnome.desktop.interface", "icon-theme"])
             .output()
@@ -95,21 +144,84 @@ fn detect_icon_themes() -> Vec<String> {
                 .trim_matches('\'')
                 .trim_matches('"')
                 .to_string();
-            if !name.is_empty() {
-                themes.push(name);
-            }
+            push_theme(&name);
         }
     }
 
-    for fallback in ["hicolor", "Papirus", "Adwaita", "breeze", "gnome"] {
-        if !themes.iter().any(|t| t.eq_ignore_ascii_case(fallback)) {
-            themes.push(fallback.to_string());
+    for fallback in [
+        "Papirus-Dark",
+        "Papirus",
+        "Adwaita",
+        "breeze-dark",
+        "breeze",
+        "Yaru",
+        "gnome",
+        "hicolor",
+    ] {
+        push_theme(fallback);
+    }
+
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') || name_str == "default" {
+                continue;
+            }
+            if entry.path().join("index.theme").is_file() {
+                push_theme(name_str);
+            }
         }
     }
     themes
 }
 
-fn resolve_icon_path(icon_name: &str, roots: &[PathBuf], themes: &[String]) -> Option<PathBuf> {
+#[cfg(target_os = "linux")]
+fn read_gtk_icon_theme(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("gtk-icon-theme-name")
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let val = val.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_kde_icon_theme(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    let mut in_icons = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_icons = trimmed == "[Icons]";
+        } else if in_icons && let Some(val) = trimmed.strip_prefix("Theme=") {
+            let val = val.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_icon_path(
+    icon_name: &str,
+    roots: &[PathBuf],
+    pixmaps: &[PathBuf],
+    themes: &[String],
+) -> Option<PathBuf> {
     let name = icon_name.trim();
     if name.is_empty() {
         return None;
@@ -169,9 +281,9 @@ fn resolve_icon_path(icon_name: &str, roots: &[PathBuf], themes: &[String]) -> O
         }
     }
 
-    for dir in ["/usr/share/pixmaps", "/usr/share/icons"] {
+    for dir in pixmaps.iter().chain(roots.iter()) {
         for ext in ["png", "svg"] {
-            let candidate = Path::new(dir).join(format!("{stem}.{ext}"));
+            let candidate = dir.join(format!("{stem}.{ext}"));
             if candidate.is_file() {
                 return Some(candidate);
             }
