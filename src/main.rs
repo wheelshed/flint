@@ -1,27 +1,92 @@
 mod apps;
+mod config;
 mod history;
+mod updater;
 
 use cpui::{
-    App, AppControl, Appearance, CursorIcon, Key, Options, Shortcut, Style, Ui, Window,
+    App, AppControl, Appearance, Color, CursorIcon, IconName, Key, Options, Shortcut, Style,
+    Theme, Ui, Window,
 };
 use cpui_desktop::{Acquired, Event, GlobalShortcuts, SingleInstance};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use apps::{AppEntry, load_apps};
+use config::{AppConfig, UpdateMode};
 use history::History;
+use updater::{CURRENT_VERSION, UpdateState, Updater};
 
 const APP_ID: &str = "io.github.wheelshed.flint";
-const DEFAULT_HOTKEY: &str = "alt-space";
+const HOTKEY_PRESETS: &[(&str, &str)] = &[
+    ("alt-space", "Alt+Space"),
+    ("ctrl-space", "Ctrl+Space"),
+    ("ctrl-shift-space", "Ctrl+Shift+Space"),
+    ("alt-k", "Alt+K"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Search,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HotkeyStatus {
+    Active,
+    Taken,
+    Unavailable,
+}
+
+struct Palette {
+    bg: Color,
+    surface: Color,
+    footer: Color,
+    row_hover: Color,
+    row_selected: Color,
+    row_selected_border: Color,
+    badge_bg: Color,
+    badge_selected_bg: Color,
+    border: Color,
+    text_muted: Color,
+    accent: Color,
+    success: Color,
+    danger: Color,
+}
+
+impl Palette {
+    const DARK: Palette = Palette {
+        bg: Color::hex(0x141518),
+        surface: Color::hex(0x1a1c21),
+        footer: Color::hex(0x111215),
+        row_hover: Color::hex(0x1c1f26),
+        row_selected: Color::hex(0x252933),
+        row_selected_border: Color::hex(0x363c4a),
+        badge_bg: Color::hex(0x22252d),
+        badge_selected_bg: Color::hex(0x303644),
+        border: Color::hex(0x262932),
+        text_muted: Color::hex(0x848a96),
+        accent: Color::hex(0x60a5fa),
+        success: Color::hex(0x34d399),
+        danger: Color::hex(0xf87171),
+    };
+}
 
 struct Launcher {
     instance: Option<SingleInstance>,
     shortcuts: Option<GlobalShortcuts>,
+    registered_hotkey: Option<Shortcut>,
+    hotkey_status: HotkeyStatus,
+    config: AppConfig,
+    hotkey_draft: String,
+    hotkey_error: Option<String>,
+    updater: Updater,
+    checked_on_boot: bool,
+    pending_restart: Option<bool>, // Some(start_hidden)
+    view: View,
     apps: Vec<AppEntry>,
     history: History,
     matcher: Matcher,
     query: String,
-    /// Indices into `self.apps`, sorted by match score + frecency.
     results: Vec<usize>,
     selected: usize,
     need_focus: bool,
@@ -30,12 +95,43 @@ struct Launcher {
 }
 
 impl Launcher {
-    fn new(instance: Option<SingleInstance>, shortcuts: Option<GlobalShortcuts>) -> Self {
+    fn new(
+        instance: Option<SingleInstance>,
+        shortcuts: Option<GlobalShortcuts>,
+        config: AppConfig,
+    ) -> Self {
+        let mut registered_hotkey = None;
+        let hotkey_status = match &shortcuts {
+            None => HotkeyStatus::Unavailable,
+            Some(gs) => match Shortcut::parse(&config.hotkey) {
+                Some(sc) => match gs.register(sc, "Toggle Flint") {
+                    Ok(()) => {
+                        registered_hotkey = Some(sc);
+                        HotkeyStatus::Active
+                    }
+                    Err(cpui_desktop::Error::Taken) => HotkeyStatus::Taken,
+                    Err(_) => HotkeyStatus::Unavailable,
+                },
+                None => HotkeyStatus::Unavailable,
+            },
+        };
+
         let apps = load_apps();
         let history = History::load();
+        let hotkey_draft = config.hotkey.clone();
+
         let mut launcher = Self {
             instance,
             shortcuts,
+            registered_hotkey,
+            hotkey_status,
+            config,
+            hotkey_draft,
+            hotkey_error: None,
+            updater: Updater::new(),
+            checked_on_boot: false,
+            pending_restart: None,
+            view: View::Search,
             apps,
             history,
             matcher: Matcher::new(Config::DEFAULT),
@@ -51,11 +147,71 @@ impl Launcher {
     }
 
     fn prepare_show(&mut self) {
+        self.view = View::Search;
         self.query.clear();
         self.refilter();
         self.need_focus = true;
         self.need_scroll = true;
         self.was_focused = false;
+    }
+
+    fn open_settings(&mut self) {
+        self.view = View::Settings;
+        self.hotkey_draft = self.config.hotkey.clone();
+        self.hotkey_error = None;
+    }
+
+    fn back_to_search(&mut self) {
+        self.view = View::Search;
+        self.need_focus = true;
+    }
+
+    fn apply_hotkey(&mut self, raw: &str) {
+        let normalized = raw.trim().to_lowercase();
+        let Some(new_sc) = Shortcut::parse(&normalized) else {
+            self.hotkey_error = Some("格式无效，如 alt-space".into());
+            return;
+        };
+
+        if self.registered_hotkey == Some(new_sc) {
+            self.config.hotkey = normalized.clone();
+            self.hotkey_draft = normalized;
+            self.config.save();
+            self.hotkey_status = HotkeyStatus::Active;
+            self.hotkey_error = None;
+            return;
+        }
+
+        let Some(gs) = &self.shortcuts else {
+            self.config.hotkey = normalized.clone();
+            self.hotkey_draft = normalized;
+            self.config.save();
+            self.hotkey_status = HotkeyStatus::Unavailable;
+            self.hotkey_error = Some("当前桌面不支持全局注册".into());
+            return;
+        };
+
+        match gs.register(new_sc, "Toggle Flint") {
+            Ok(()) => {
+                if let Some(old) = self.registered_hotkey.replace(new_sc) {
+                    gs.unregister(old);
+                }
+                self.config.hotkey = normalized.clone();
+                self.hotkey_draft = normalized;
+                self.config.save();
+                self.hotkey_status = HotkeyStatus::Active;
+                self.hotkey_error = None;
+            }
+            Err(cpui_desktop::Error::Taken) => {
+                self.hotkey_error = Some("已被系统或其他应用占用".into());
+            }
+            Err(cpui_desktop::Error::Unsupported) => {
+                self.hotkey_error = Some("不支持该按键组合".into());
+            }
+            Err(_) => {
+                self.hotkey_error = Some("注册失败".into());
+            }
+        }
     }
 
     fn reload_apps(&mut self) {
@@ -117,58 +273,17 @@ impl Launcher {
             ui.hide_window();
         }
     }
-}
 
-impl App for Launcher {
-    fn update(&mut self, app: &mut AppControl<'_>) {
-        let mut toggle = false;
-        let mut activation_token: Option<String> = None;
-
-        if let Some(instance) = &self.instance {
-            instance.wake_with(app.waker());
-            for activation in instance.activations() {
-                toggle = true;
-                if let Some(tok) = activation.activation_token() {
-                    activation_token = Some(tok.to_string());
-                }
-            }
-        }
-
-        if let Some(shortcuts) = &self.shortcuts {
-            shortcuts.wake_with(app.waker());
-            for event in shortcuts.events() {
-                if let Event::Pressed(_) = event {
-                    toggle = true;
-                }
-            }
-        }
-
-        if toggle {
-            if app.is_window_visible(Window::MAIN) {
-                self.was_focused = false;
-                app.hide_window(Window::MAIN);
-            } else {
-                self.prepare_show();
-                app.focus_window_with_token(Window::MAIN, activation_token.as_deref());
-            }
-        }
-
-        if app.windows().is_empty() {
+    fn perform_restart(&mut self, app: &mut AppControl<'_>, start_hidden: bool) {
+        // Release single-instance lock & global hotkeys before spawning the new binary.
+        drop(self.shortcuts.take());
+        drop(self.instance.take());
+        if updater::spawn_restarted(start_hidden).is_ok() {
             app.quit();
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui<'_>) {
-        // Blur-to-hide: once the window has gained focus, clicking outside hides it.
-        let focused = ui.window_focused();
-        if self.was_focused && !focused {
-            self.was_focused = false;
-            ui.hide_window();
-            return;
-        }
-        self.was_focused = focused;
-
-        // Intercept navigation/action keys BEFORE text_input claims editing keys.
+    fn ui_search(&mut self, ui: &mut Ui<'_>, p: &Palette) {
         let move_down = ui.take_key(Key::Down)
             || ui.shortcut_pressed(Shortcut::new('j').ctrl())
             || ui.shortcut_pressed(Shortcut::new('n').ctrl());
@@ -177,14 +292,6 @@ impl App for Launcher {
             || ui.shortcut_pressed(Shortcut::new('p').ctrl());
         let submit = ui.take_key(Key::Enter);
         let escape = ui.take_key(Key::Escape);
-
-        if ui.shortcut_pressed(Shortcut::new('q').ctrl()) {
-            ui.quit();
-            return;
-        }
-        if ui.shortcut_pressed(Shortcut::new('r').ctrl()) {
-            self.reload_apps();
-        }
 
         if move_down {
             self.move_selection(1);
@@ -209,143 +316,688 @@ impl App for Launcher {
             return;
         }
 
-        let theme = ui.theme();
         let mut clicked_idx: Option<usize> = None;
+        let mut go_settings = false;
+        let mut trigger_update = false;
+        let mut trigger_restart = false;
 
-        ui.container(
-            Style::column()
-                .w_fill()
-                .h_fill()
-                .bg(theme.background)
-                .border(1, theme.border_strong),
-        )
-        .children(|ui| {
-            // 1. Search bar
-            ui.container(Style::row().w_fill().px(14).py(10).items_center())
+        // 1. Search bar
+        ui.container(Style::row().w_fill().px(14).py(10).gap(10).items_center())
+            .children(|ui| {
+                ui.icon(IconName::Search).size(16).text_color(p.text_muted);
+
+                let input = ui
+                    .text_input(&mut self.query)
+                    .placeholder("搜索应用")
+                    .unframed()
+                    .large()
+                    .autofocus()
+                    .w_fill()
+                    .response();
+
+                if std::mem::take(&mut self.need_focus) {
+                    ui.focus(&input);
+                }
+                if input.changed() {
+                    self.refilter();
+                }
+
+                if ui
+                    .button("")
+                    .icon(IconName::Settings)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .tooltip("设置  Ctrl+,")
+                    .clicked()
+                {
+                    go_settings = true;
+                }
+            });
+
+        ui.separator();
+
+        // 2. Results list
+        if self.results.is_empty() {
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .h_fill()
+                    .items_center()
+                    .justify_center(),
+            )
+            .children(|ui| {
+                ui.text("无匹配应用").muted();
+            });
+        } else {
+            ui.container(Style::column().w_fill().h_fill().px(8).py(6))
                 .children(|ui| {
-                    let input = ui
-                        .text_input(&mut self.query)
-                        .placeholder("Search apps (name / pinyin / cmd)...")
-                        .unframed()
-                        .large()
-                        .autofocus()
-                        .w_fill()
-                        .response();
+                    let list_resp = ui
+                        .list(self.results.len())
+                        .row_height(46)
+                        .fill()
+                        .show(|ui, idx| {
+                            let app = &self.apps[self.results[idx]];
+                            let is_selected = idx == self.selected;
 
-                    if std::mem::take(&mut self.need_focus) {
-                        ui.focus(&input);
-                    }
-                    if input.changed() {
-                        self.refilter();
-                    }
-                });
+                            let mut row_style = Style::row()
+                                .w_fill()
+                                .h(42)
+                                .px(10)
+                                .gap(10)
+                                .rounded(8)
+                                .items_center()
+                                .justify_between()
+                                .bg(if is_selected { p.row_selected } else { p.bg });
 
-            ui.separator();
+                            if is_selected {
+                                row_style = row_style.border(1, p.row_selected_border);
+                            }
 
-            // 2. Results list
-            if self.results.is_empty() {
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .h_fill()
-                        .items_center()
-                        .justify_center(),
-                )
-                .children(|ui| {
-                    ui.text("No matching applications").muted();
-                });
-            } else {
-                let list_resp = ui
-                    .list(self.results.len())
-                    .row_height(48)
-                    .fill()
-                    .show(|ui, idx| {
-                        let app = &self.apps[self.results[idx]];
-                        let is_selected = idx == self.selected;
+                            let (_, resp) = ui
+                                .container(row_style)
+                                .hover(|s| {
+                                    if is_selected {
+                                        s
+                                    } else {
+                                        s.bg(p.row_hover)
+                                    }
+                                })
+                                .children_with_response(|ui| {
+                                    ui.container(
+                                        Style::row().gap(10).items_center().w_fill(),
+                                    )
+                                    .children(|ui| {
+                                        // 26x26 subtle monogram / terminal badge
+                                        ui.container(
+                                            Style::row()
+                                                .w(26)
+                                                .h(26)
+                                                .rounded(6)
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(if is_selected {
+                                                    p.badge_selected_bg
+                                                } else {
+                                                    p.badge_bg
+                                                }),
+                                        )
+                                        .children(|ui| {
+                                            if app.terminal {
+                                                ui.icon(IconName::Terminal)
+                                                    .size(13)
+                                                    .text_color(p.text_muted);
+                                            } else {
+                                                let initial = app_initial(&app.name);
+                                                ui.text(initial)
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(if is_selected {
+                                                        Color::hex(0xf3f4f6)
+                                                    } else {
+                                                        p.text_muted
+                                                    });
+                                            }
+                                        });
 
-                        let row_style = Style::row()
-                            .w_fill()
-                            .h(48)
-                            .px(16)
-                            .gap(12)
-                            .items_center()
-                            .justify_between()
-                            .bg(if is_selected {
-                                theme.selection
-                            } else {
-                                theme.background
-                            });
+                                        // Title + subtitle
+                                        ui.container(Style::column().gap(1).w_fill())
+                                            .children(|ui| {
+                                                ui.text(&app.name).font_medium().truncate();
+                                                ui.text(&app.subtitle)
+                                                    .text_sm()
+                                                    .muted()
+                                                    .truncate();
+                                            });
+                                    });
 
-                        let (_, resp) = ui
-                            .container(row_style)
-                            .hover(|s| {
-                                if is_selected {
-                                    s
-                                } else {
-                                    s.bg(theme.muted)
-                                }
-                            })
-                            .children_with_response(|ui| {
-                                ui.container(Style::column().gap(2).w_fill()).children(|ui| {
-                                    ui.text(&app.name).font_medium().truncate();
-                                    ui.text(&app.subtitle).text_sm().muted().truncate();
+                                    if is_selected {
+                                        ui.kbd("↵");
+                                    }
                                 });
-                            });
 
-                        if resp.hovered() {
-                            ui.set_cursor(CursorIcon::Pointer);
-                        }
-                        if resp.clicked() {
-                            clicked_idx = Some(idx);
-                        }
-                    });
+                            if resp.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            if resp.clicked() {
+                                clicked_idx = Some(idx);
+                            }
+                        });
 
-                if std::mem::take(&mut self.need_scroll) && !self.results.is_empty() {
-                    ui.scroll_to_row(&list_resp, self.selected);
+                    if std::mem::take(&mut self.need_scroll) && !self.results.is_empty() {
+                        ui.scroll_to_row(&list_resp, self.selected);
+                    }
+                });
+        }
+
+        ui.separator();
+
+        // 3. Minimal self-explanatory footer (draggable)
+        ui.container(
+            Style::row()
+                .w_fill()
+                .px(14)
+                .py(7)
+                .bg(p.footer)
+                .items_center()
+                .justify_between(),
+        )
+        .drag_window()
+        .children(|ui| {
+            // Left: subtle brand or update status pill
+            match &self.updater.state {
+                UpdateState::Available(info) => {
+                    let label = format!("v{} 可用 · 更新", info.version);
+                    if ui.button(label).ghost().small().clicked() {
+                        trigger_update = true;
+                    }
+                }
+                UpdateState::Downloading(_) => {
+                    ui.container(Style::row().gap(6).items_center())
+                        .children(|ui| {
+                            ui.spinner().size(12);
+                            ui.text("正在更新…").text_sm().muted();
+                        });
+                }
+                UpdateState::ReadyToRestart(ver) => {
+                    let label = format!("v{ver} 已就绪 · 重启生效");
+                    if ui.button(label).ghost().small().clicked() {
+                        trigger_restart = true;
+                    }
+                }
+                _ => {
+                    ui.container(Style::row().gap(6).items_center())
+                        .children(|ui| {
+                            ui.icon(IconName::Flame).size(13).text_color(p.text_muted);
+                            ui.text("Flint").text_sm().muted();
+                        });
                 }
             }
 
-            ui.separator();
-
-            // 3. Minimal footer (drag here if you want to move the window)
-            ui.container(
-                Style::row()
-                    .w_fill()
-                    .px(14)
-                    .py(7)
-                    .items_center()
-                    .justify_between(),
-            )
-            .drag_window()
-            .children(|ui| {
-                ui.text("↑↓ / ^J^K 选择   ↵ 启动   Esc 隐藏   ^R 刷新   ^Q 退出")
-                    .text_sm()
-                    .muted();
-                ui.text(format!("{}/{}", self.results.len(), self.apps.len()))
-                    .text_sm()
-                    .muted();
-            });
+            // Right: clean keycap hints
+            ui.container(Style::row().gap(12).items_center())
+                .children(|ui| {
+                    ui.container(Style::row().gap(5).items_center())
+                        .children(|ui| {
+                            ui.kbd("↵");
+                            ui.text("打开").text_sm().muted();
+                        });
+                    ui.container(Style::row().gap(5).items_center())
+                        .children(|ui| {
+                            ui.kbd("Ctrl+,");
+                            ui.text("设置").text_sm().muted();
+                        });
+                });
         });
 
-        if let Some(idx) = clicked_idx {
+        if go_settings {
+            self.open_settings();
+        } else if trigger_update {
+            if let UpdateState::Available(info) = self.updater.state.clone() {
+                self.updater.start_download(info, ui.waker());
+            }
+        } else if trigger_restart {
+            self.pending_restart = Some(false);
+            ui.waker().wake();
+        } else if let Some(idx) = clicked_idx {
             self.launch_at(idx, ui);
+        }
+    }
+
+    fn ui_settings(&mut self, ui: &mut Ui<'_>, p: &Palette) {
+        if ui.take_key(Key::Escape) {
+            self.back_to_search();
+            return;
+        }
+
+        let mut go_back = false;
+        let mut apply_preset: Option<String> = None;
+        let mut apply_draft = false;
+        let mut check_now = false;
+        let mut download_now = false;
+        let mut restart_now = false;
+        let mut reload_now = false;
+        let mut quit_now = false;
+
+        // 1. Settings header
+        ui.container(
+            Style::row()
+                .w_fill()
+                .px(14)
+                .py(10)
+                .items_center()
+                .justify_between(),
+        )
+        .children(|ui| {
+            ui.container(Style::row().gap(8).items_center())
+                .children(|ui| {
+                    if ui
+                        .button("")
+                        .icon(IconName::ArrowLeft)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("返回  Esc")
+                        .clicked()
+                    {
+                        go_back = true;
+                    }
+                    ui.text("设置").font_semibold();
+                });
+
+            ui.text(format!("v{CURRENT_VERSION}")).text_sm().muted();
+        });
+
+        ui.separator();
+
+        // 2. Settings body (two clean cards, zero verbose paragraphs)
+        ui.container(Style::column().w_fill().h_fill().p(16).gap(12))
+            .children(|ui| {
+                // Card A: Global Hotkey
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .p(14)
+                        .gap(10)
+                        .rounded(10)
+                        .bg(p.surface)
+                        .border(1, p.border),
+                )
+                .children(|ui| {
+                    ui.container(Style::row().w_fill().items_center().justify_between())
+                        .children(|ui| {
+                            ui.container(Style::row().gap(8).items_center())
+                                .children(|ui| {
+                                    ui.icon(IconName::Keyboard)
+                                        .size(15)
+                                        .text_color(p.text_muted);
+                                    ui.text("全局快捷键").font_medium();
+                                });
+
+                            ui.container(Style::row().gap(8).items_center())
+                                .children(|ui| {
+                                    let display = format_hotkey(&self.config.hotkey);
+                                    ui.kbd(display);
+                                    match self.hotkey_status {
+                                        HotkeyStatus::Active => {
+                                            ui.badge("已生效").success();
+                                        }
+                                        HotkeyStatus::Taken => {
+                                            ui.badge("被占用").danger();
+                                        }
+                                        HotkeyStatus::Unavailable => {
+                                            ui.badge("系统绑定").warning();
+                                        }
+                                    }
+                                });
+                        });
+
+                    // Preset pills
+                    ui.container(Style::row().w_fill().gap(6).items_center())
+                        .children(|ui| {
+                            for &(value, label) in HOTKEY_PRESETS {
+                                let active = self.config.hotkey.eq_ignore_ascii_case(value);
+                                let btn = ui.button(label).small();
+                                let clicked = if active {
+                                    btn.primary().clicked()
+                                } else {
+                                    btn.outline().clicked()
+                                };
+                                if clicked {
+                                    apply_preset = Some(value.to_string());
+                                }
+                            }
+                        });
+
+                    // Custom hotkey row
+                    ui.container(Style::row().w_fill().gap(8).items_center())
+                        .children(|ui| {
+                            let resp = ui
+                                .text_input(&mut self.hotkey_draft)
+                                .placeholder("自定义，如 alt-space / ctrl-shift-k")
+                                .small()
+                                .w_fill()
+                                .response();
+                            if resp.submitted() {
+                                apply_draft = true;
+                            }
+                            let valid = Shortcut::parse(self.hotkey_draft.trim()).is_some();
+                            let unchanged = self
+                                .hotkey_draft
+                                .trim()
+                                .eq_ignore_ascii_case(&self.config.hotkey);
+                            if ui
+                                .button("应用")
+                                .small()
+                                .outline()
+                                .disabled(!valid || unchanged)
+                                .clicked()
+                            {
+                                apply_draft = true;
+                            }
+                        });
+
+                    if let Some(err) = &self.hotkey_error {
+                        ui.text(err).text_sm().text_color(p.danger);
+                    }
+                });
+
+                // Card B: Updates
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .p(14)
+                        .gap(12)
+                        .rounded(10)
+                        .bg(p.surface)
+                        .border(1, p.border),
+                )
+                .children(|ui| {
+                    ui.container(Style::row().w_fill().items_center().justify_between())
+                        .children(|ui| {
+                            ui.container(Style::row().gap(8).items_center())
+                                .children(|ui| {
+                                    ui.icon(IconName::Download)
+                                        .size(15)
+                                        .text_color(p.text_muted);
+                                    ui.text("更新方式").font_medium();
+                                });
+
+                            let mut mode = self.config.update_mode;
+                            if ui.segmented(&mut mode).small().children(|s| {
+                                s.item(UpdateMode::Manual, "手动确认");
+                                s.item(UpdateMode::Auto, "自动更新");
+                            }) {
+                                self.config.update_mode = mode;
+                                self.config.save();
+                                if mode == UpdateMode::Auto
+                                    && let UpdateState::Available(info) =
+                                        self.updater.state.clone()
+                                {
+                                    self.updater.start_download(info, ui.waker());
+                                }
+                            }
+                        });
+
+                    ui.separator();
+
+                    ui.container(Style::row().w_fill().items_center().justify_between())
+                        .children(|ui| {
+                            match &self.updater.state {
+                                UpdateState::Idle => {
+                                    ui.text(format!("当前 v{CURRENT_VERSION}")).text_sm().muted();
+                                }
+                                UpdateState::Checking => {
+                                    ui.container(Style::row().gap(6).items_center())
+                                        .children(|ui| {
+                                            ui.spinner().size(12);
+                                            ui.text("检查中…").text_sm().muted();
+                                        });
+                                }
+                                UpdateState::UpToDate => {
+                                    ui.container(Style::row().gap(6).items_center())
+                                        .children(|ui| {
+                                            ui.icon(IconName::Check)
+                                                .size(13)
+                                                .text_color(p.success);
+                                            ui.text("已是最新").text_sm().muted();
+                                        });
+                                }
+                                UpdateState::Available(info) => {
+                                    ui.text(format!("发现新版本 v{}", info.version))
+                                        .text_sm()
+                                        .text_color(p.accent);
+                                }
+                                UpdateState::Downloading(ver) => {
+                                    ui.container(Style::row().gap(6).items_center())
+                                        .children(|ui| {
+                                            ui.spinner().size(12);
+                                            ui.text(format!("正在下载 v{ver}…"))
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                }
+                                UpdateState::ReadyToRestart(ver) => {
+                                    ui.text(format!("v{ver} 已就绪"))
+                                        .text_sm()
+                                        .text_color(p.success);
+                                }
+                                UpdateState::Error(err) => {
+                                    ui.text(err).text_sm().text_color(p.danger);
+                                }
+                            }
+
+                            match &self.updater.state {
+                                UpdateState::Available(_) => {
+                                    if ui.button("立即更新").small().primary().clicked() {
+                                        download_now = true;
+                                    }
+                                }
+                                UpdateState::ReadyToRestart(_) => {
+                                    if ui.button("重启生效").small().primary().clicked() {
+                                        restart_now = true;
+                                    }
+                                }
+                                UpdateState::Checking | UpdateState::Downloading(_) => {
+                                    ui.button("检查更新").small().outline().disabled(true);
+                                }
+                                _ => {
+                                    if ui.button("检查更新").small().outline().clicked() {
+                                        check_now = true;
+                                    }
+                                }
+                            }
+                        });
+                });
+            });
+
+        ui.separator();
+
+        // 3. Settings footer
+        ui.container(
+            Style::row()
+                .w_fill()
+                .px(14)
+                .py(7)
+                .bg(p.footer)
+                .items_center()
+                .justify_between(),
+        )
+        .drag_window()
+        .children(|ui| {
+            ui.container(Style::row().gap(6).items_center())
+                .children(|ui| {
+                    if ui.button("刷新应用").ghost().small().clicked() {
+                        reload_now = true;
+                    }
+                    if ui
+                        .button("退出")
+                        .icon(IconName::Power)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        quit_now = true;
+                    }
+                });
+
+            ui.container(Style::row().gap(5).items_center())
+                .children(|ui| {
+                    ui.kbd("Esc");
+                    ui.text("返回").text_sm().muted();
+                });
+        });
+
+        if go_back {
+            self.back_to_search();
+        } else if let Some(preset) = apply_preset {
+            self.apply_hotkey(&preset);
+        } else if apply_draft {
+            let draft = self.hotkey_draft.clone();
+            self.apply_hotkey(&draft);
+        } else if check_now {
+            self.updater.start_check(ui.waker());
+        } else if download_now {
+            if let UpdateState::Available(info) = self.updater.state.clone() {
+                self.updater.start_download(info, ui.waker());
+            }
+        } else if restart_now {
+            self.pending_restart = Some(false);
+            ui.waker().wake();
+        } else if reload_now {
+            self.reload_apps();
+            self.back_to_search();
+        } else if quit_now {
+            ui.quit();
         }
     }
 }
 
-fn window_options() -> Options {
+impl App for Launcher {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        let waker = app.waker();
+
+        if !self.checked_on_boot {
+            self.checked_on_boot = true;
+            self.updater.start_check(waker.clone());
+        }
+
+        let auto_mode = self.config.update_mode == UpdateMode::Auto;
+        self.updater.poll(auto_mode, &waker);
+
+        // User-triggered restart
+        if let Some(start_hidden) = self.pending_restart.take() {
+            self.perform_restart(app, start_hidden);
+            return;
+        }
+
+        // Silent hot-restart in Auto mode once the window is hidden
+        if auto_mode
+            && matches!(self.updater.state, UpdateState::ReadyToRestart(_))
+            && !app.is_window_visible(Window::MAIN)
+        {
+            self.perform_restart(app, true);
+            return;
+        }
+
+        let mut toggle = false;
+        let mut activation_token: Option<String> = None;
+
+        if let Some(instance) = &self.instance {
+            instance.wake_with(waker.clone());
+            for activation in instance.activations() {
+                toggle = true;
+                if let Some(tok) = activation.activation_token() {
+                    activation_token = Some(tok.to_string());
+                }
+            }
+        }
+
+        if let Some(shortcuts) = &self.shortcuts {
+            shortcuts.wake_with(waker);
+            for event in shortcuts.events() {
+                if let Event::Pressed(_) = event {
+                    toggle = true;
+                }
+            }
+        }
+
+        if toggle {
+            if app.is_window_visible(Window::MAIN) {
+                self.was_focused = false;
+                app.hide_window(Window::MAIN);
+            } else {
+                self.prepare_show();
+                app.focus_window_with_token(Window::MAIN, activation_token.as_deref());
+            }
+        }
+
+        if app.windows().is_empty() {
+            app.quit();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        // Blur-to-hide
+        let focused = ui.window_focused();
+        if self.was_focused && !focused {
+            self.was_focused = false;
+            ui.hide_window();
+            // Trigger update() so Auto mode can silently hot-restart right after hiding.
+            if self.config.update_mode == UpdateMode::Auto
+                && matches!(self.updater.state, UpdateState::ReadyToRestart(_))
+            {
+                ui.waker().wake();
+            }
+            return;
+        }
+        self.was_focused = focused;
+
+        // Global in-window shortcuts
+        if ui.shortcut_pressed(Shortcut::new('q').ctrl()) {
+            ui.quit();
+            return;
+        }
+        if ui.shortcut_pressed(Shortcut::new('r').ctrl()) {
+            self.reload_apps();
+        }
+        if ui.shortcut_pressed(Shortcut::new(',').ctrl()) {
+            match self.view {
+                View::Search => self.open_settings(),
+                View::Settings => self.back_to_search(),
+            }
+        }
+
+        let p = &Palette::DARK;
+        ui.container(
+            Style::column()
+                .w_fill()
+                .h_fill()
+                .bg(p.bg)
+                .border(1, p.border),
+        )
+        .children(|ui| match self.view {
+            View::Search => self.ui_search(ui, p),
+            View::Settings => self.ui_settings(ui, p),
+        });
+    }
+}
+
+fn app_initial(name: &str) -> String {
+    name.chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "·".to_string())
+}
+
+fn format_hotkey(raw: &str) -> String {
+    Shortcut::parse(raw)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| raw.to_string())
+}
+
+fn flint_theme() -> Theme {
+    Theme::dark().with_accent(Palette::DARK.accent)
+}
+
+fn window_options(start_hidden: bool) -> Options {
+    let theme = flint_theme();
     Options::new("Flint")
         .app_id(APP_ID)
-        .size(620, 430)
+        .size(620, 440)
         .centered()
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
+        .visible(!start_hidden)
         .appearance(Appearance::Dark)
+        .themes(theme, theme)
 }
 
 fn main() -> Result<(), cpui::Error> {
+    let start_hidden = std::env::args().any(|a| a == "--hidden");
+
     let instance = match SingleInstance::acquire(APP_ID) {
         Ok(Acquired::Held(inst)) => Some(inst),
         Ok(Acquired::Forwarded) => return Ok(()),
@@ -355,30 +1007,17 @@ fn main() -> Result<(), cpui::Error> {
         }
     };
 
-    let hotkey_str =
-        std::env::var("FLINT_HOTKEY").unwrap_or_else(|_| DEFAULT_HOTKEY.to_string());
+    let config = AppConfig::load();
     let shortcuts = match GlobalShortcuts::new(APP_ID) {
-        Ok(gs) => {
-            if let Some(shortcut) = Shortcut::parse(&hotkey_str) {
-                if let Err(err) = gs.register(shortcut, "Toggle Flint") {
-                    eprintln!(
-                        "[flint] failed to register hotkey '{hotkey_str}': {err}\n\
-                         Tip: bind your desktop shortcut to run `flint` directly (SingleInstance will toggle it)."
-                    );
-                }
-            } else {
-                eprintln!("[flint] invalid FLINT_HOTKEY='{hotkey_str}'");
-            }
-            Some(gs)
-        }
+        Ok(gs) => Some(gs),
         Err(err) => {
-            eprintln!(
-                "[flint] GlobalShortcuts unavailable: {err}\n\
-                 Tip: bind your desktop shortcut to run `flint` directly."
-            );
+            eprintln!("[flint] GlobalShortcuts unavailable: {err}");
             None
         }
     };
 
-    cpui::run(window_options(), Launcher::new(instance, shortcuts))
+    cpui::run(
+        window_options(start_hidden),
+        Launcher::new(instance, shortcuts, config),
+    )
 }
