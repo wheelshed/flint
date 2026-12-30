@@ -85,7 +85,7 @@ pub fn set_autostart(enabled: bool) {
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=Flint\n\
-             Comment=Start Flint in background\n\
+             Comment=在后台启动 Flint\n\
              Exec={} --hidden\n\
              Icon={APP_ID}\n\
              Terminal=false\n\
@@ -146,8 +146,8 @@ pub fn run_user_install() -> Result<(), String> {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Flint\n\
-         GenericName=Application Launcher\n\
-         Comment=Minimal CPU-rendered keyboard launcher\n\
+         GenericName=应用启动器\n\
+         Comment=更轻、更快的 Linux 桌面启动器\n\
          Exec={}\n\
          Icon={APP_ID}\n\
          Terminal=false\n\
@@ -166,7 +166,7 @@ pub fn run_user_install() -> Result<(), String> {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Flint\n\
-         Comment=Start Flint in background\n\
+         Comment=在后台启动 Flint\n\
          Exec={} --hidden\n\
          Icon={APP_ID}\n\
          Terminal=false\n\

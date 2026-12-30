@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Flint
-GenericName=Application Launcher
-Comment=Minimal CPU-rendered keyboard launcher
+GenericName=应用启动器
+Comment=更轻、更快的 Linux 桌面启动器
 Exec=/usr/bin/flint
 Icon=io.github.wheelshed.flint
 Terminal=false

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Flint
-Comment=Start Flint in background
+Comment=在后台启动 Flint
 Exec=/usr/bin/flint --hidden
 Icon=io.github.wheelshed.flint
 Terminal=false

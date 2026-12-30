@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/flint.svg" width="72" height="72" alt="Flint logo" />
   <h1>Flint</h1>
-  <p>面向无 GPU Linux X11 桌面的轻量应用启动器，基于 <a href="https://github.com/DEEIX-AI/cpui">cpui</a> 纯 CPU 渲染，预编译包兼容 <code>glibc 2.28+</code>。</p>
+  <p>更轻、更快的 Linux 桌面启动器。按下快捷键即刻搜索应用、切回已开窗口或检索剪贴板；基于 Rust 与 <a href="https://github.com/DEEIX-AI/cpui">cpui</a> 纯 CPU 渲染，无浏览器运行时，主力机上轻快不占显存，老旧电脑、虚拟机等低配环境也同样顺手。</p>
   <p>
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/search-dark.png" />
@@ -11,17 +11,18 @@
   </p>
 </div>
 
-## 做了什么
+## 特性
 
-- 扫描 `.desktop` 应用与图标，支持名称、命令、全拼及拼音首字母模糊匹配，按使用频率排序。
-- 回车优先切回 X11 上已打开的窗口，避免重复启动；`Shift+Enter` 强制新开实例。
-- 剪贴板历史（搜索 `cb` / `剪贴板` 或按 `Ctrl+Shift+V`）：基于 X11 `XFixes` 事件监听文本、链接、代码与 PNG 图片，支持双栏预览、过滤、固定与去重（自动跳过密码管理器敏感项）。
-- 常驻系统托盘，单实例运行，支持修改全局快捷键、浅/深色主题与 XDG 开机自启。
-- 内置 GitHub Releases 更新检查与热重启升级，自动读取环境或桌面系统代理（`gsettings` / `kioslaverc`）。
+- **原生、轻量、不挑硬件**：Rust 原生编译的单个程序（下载包约 6 MB），没有 Electron 或浏览器运行时；空闲时不重绘、低内存占用、即按即应。纯 CPU 渲染意味着主力机上不抢显存、少踩显卡驱动坑，没有 GPU 加速的老旧电脑、虚拟机和云桌面也能流畅运行。
+- **搜索与切窗**：扫描 `.desktop` 应用与真实图标，支持应用名、命令、全拼及拼音首字母模糊匹配，按使用频率排序；回车优先切回已打开的窗口，避免重复启动，`Shift+Enter` 强制新开实例。
+- **剪贴板历史**：按 `Ctrl+Shift+V`（或搜索 `cb` / `剪贴板`）查看文本、链接、代码与 PNG 图片记录，支持双栏预览、分类过滤、固定与去重，自动跳过密码管理器敏感项。
+- **常驻即用**：单实例常驻系统托盘，支持浅/深色主题、自定义全局快捷键、XDG 开机自启，以及感知系统代理的 GitHub Releases 检查更新与热重启升级。
 
 ## 安装
 
-### 用户目录安装（推荐，免 sudo，支持应用内静默更新）
+预编译包支持 Linux `x86_64`，向下兼容至 `glibc 2.28+`（从 RHEL / AlmaLinux / Rocky 8、Debian 10、Ubuntu 18.10 到各类最新发行版均可直接运行）。全局快捷键、窗口切回与剪贴板监听目前基于 X11。
+
+### 用户目录安装（推荐，免 sudo，支持应用内更新）
 
 ```bash
 pkill -x flint 2>/dev/null || true

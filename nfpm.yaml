@@ -7,7 +7,7 @@ section: utils
 priority: optional
 maintainer: "WheelShed <mancuoj@gmail.com>"
 description: |
-  Flint — Minimal CPU-rendered keyboard launcher for Linux X11.
+  更轻、更快的 Linux 桌面启动器，基于 cpui 纯 CPU 渲染
 homepage: "https://github.com/wheelshed/flint"
 license: Apache-2.0
 
