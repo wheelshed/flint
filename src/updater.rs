@@ -197,8 +197,7 @@ fn download_and_replace_tarball(info: &ReleaseInfo) -> Result<String, String> {
         .tarball_url
         .as_deref()
         .ok_or_else(|| "缺少 tar.gz 安装包".to_string())?;
-    let current_exe =
-        std::env::current_exe().map_err(|_| "无法定位当前程序路径".to_string())?;
+    let current_exe = std::env::current_exe().map_err(|_| "无法定位当前程序路径".to_string())?;
     let exe_dir = current_exe
         .parent()
         .ok_or_else(|| "无效的程序目录".to_string())?;
@@ -327,7 +326,12 @@ fn is_newer(remote: &str, local: &str) -> bool {
 }
 
 fn parse_semver(s: &str) -> (u64, u64, u64) {
-    let clean = s.trim().trim_start_matches('v').split('-').next().unwrap_or("");
+    let clean = s
+        .trim()
+        .trim_start_matches('v')
+        .split('-')
+        .next()
+        .unwrap_or("");
     let mut parts = clean.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
     (
         parts.next().unwrap_or(0),

@@ -210,5 +210,7 @@ pub fn run_user_uninstall() {
             let _ = fs::remove_file(&path);
         }
     }
-    println!("已移除用户态 Flint 安装文件（配置与历史保留在 ~/.config/flint 和 ~/.local/share/flint）。");
+    println!(
+        "已移除用户态 Flint 安装文件（配置与历史保留在 ~/.config/flint 和 ~/.local/share/flint）。"
+    );
 }

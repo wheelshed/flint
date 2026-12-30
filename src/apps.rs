@@ -82,9 +82,8 @@ pub fn load_apps() -> Vec<AppEntry> {
         let (name_py_full, name_py_init) = extract_pinyin(&name);
         let (_, sub_py_init) = extract_pinyin(&subtitle);
 
-        let search_key = format!(
-            "{name} {name_py_full} {name_py_init} {bin_name} {subtitle} {sub_py_init}"
-        );
+        let search_key =
+            format!("{name} {name_py_full} {name_py_init} {bin_name} {subtitle} {sub_py_init}");
 
         apps.push(AppEntry {
             id: entry.id().to_string(),
@@ -96,7 +95,7 @@ pub fn load_apps() -> Vec<AppEntry> {
         });
     }
 
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 

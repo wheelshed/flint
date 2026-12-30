@@ -5,8 +5,8 @@ mod install;
 mod updater;
 
 use cpui::{
-    App, AppControl, Appearance, Color, CursorIcon, IconName, Key, Options, Shortcut, Style,
-    Theme, Ui, Window,
+    App, AppControl, Appearance, Color, CursorIcon, IconName, Key, Options, Shortcut, Style, Theme,
+    Ui, Window,
 };
 use cpui_desktop::{Acquired, Event, GlobalShortcuts, SingleInstance};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -377,95 +377,87 @@ impl Launcher {
         } else {
             ui.container(Style::column().w_fill().h_fill().px(8).py(6))
                 .children(|ui| {
-                    let list_resp = ui
-                        .list(self.results.len())
-                        .row_height(46)
-                        .fill()
-                        .show(|ui, idx| {
-                            let app = &self.apps[self.results[idx]];
-                            let is_selected = idx == self.selected;
+                    let list_resp =
+                        ui.list(self.results.len())
+                            .row_height(46)
+                            .fill()
+                            .show(|ui, idx| {
+                                let app = &self.apps[self.results[idx]];
+                                let is_selected = idx == self.selected;
 
-                            let mut row_style = Style::row()
-                                .w_fill()
-                                .h(42)
-                                .px(10)
-                                .gap(10)
-                                .rounded(8)
-                                .items_center()
-                                .justify_between()
-                                .bg(if is_selected { p.row_selected } else { p.bg });
+                                let mut row_style = Style::row()
+                                    .w_fill()
+                                    .h(42)
+                                    .px(10)
+                                    .gap(10)
+                                    .rounded(8)
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(if is_selected { p.row_selected } else { p.bg });
 
-                            if is_selected {
-                                row_style = row_style.border(1, p.row_selected_border);
-                            }
+                                if is_selected {
+                                    row_style = row_style.border(1, p.row_selected_border);
+                                }
 
-                            let (_, resp) = ui
-                                .container(row_style)
-                                .hover(|s| {
-                                    if is_selected {
-                                        s
-                                    } else {
-                                        s.bg(p.row_hover)
-                                    }
-                                })
-                                .children_with_response(|ui| {
-                                    ui.container(
-                                        Style::row().gap(10).items_center().w_fill(),
-                                    )
-                                    .children(|ui| {
-                                        ui.container(
-                                            Style::row()
-                                                .w(26)
-                                                .h(26)
-                                                .rounded(6)
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(if is_selected {
-                                                    p.badge_selected_bg
-                                                } else {
-                                                    p.badge_bg
-                                                }),
-                                        )
-                                        .children(|ui| {
-                                            if app.terminal {
-                                                ui.icon(IconName::Terminal)
-                                                    .size(13)
-                                                    .text_color(p.text_muted);
-                                            } else {
-                                                let initial = app_initial(&app.name);
-                                                ui.text(initial)
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .text_color(if is_selected {
-                                                        Color::hex(0xf3f4f6)
-                                                    } else {
-                                                        p.text_muted
-                                                    });
-                                            }
-                                        });
-
-                                        ui.container(Style::column().gap(1).w_fill())
+                                let (_, resp) = ui
+                                    .container(row_style)
+                                    .hover(|s| if is_selected { s } else { s.bg(p.row_hover) })
+                                    .children_with_response(|ui| {
+                                        ui.container(Style::row().gap(10).items_center().w_fill())
                                             .children(|ui| {
-                                                ui.text(&app.name).font_medium().truncate();
-                                                ui.text(&app.subtitle)
-                                                    .text_sm()
-                                                    .muted()
-                                                    .truncate();
+                                                ui.container(
+                                                    Style::row()
+                                                        .w(26)
+                                                        .h(26)
+                                                        .rounded(6)
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(if is_selected {
+                                                            p.badge_selected_bg
+                                                        } else {
+                                                            p.badge_bg
+                                                        }),
+                                                )
+                                                .children(|ui| {
+                                                    if app.terminal {
+                                                        ui.icon(IconName::Terminal)
+                                                            .size(13)
+                                                            .text_color(p.text_muted);
+                                                    } else {
+                                                        let initial = app_initial(&app.name);
+                                                        ui.text(initial)
+                                                            .text_sm()
+                                                            .font_semibold()
+                                                            .text_color(if is_selected {
+                                                                Color::hex(0xf3f4f6)
+                                                            } else {
+                                                                p.text_muted
+                                                            });
+                                                    }
+                                                });
+
+                                                ui.container(Style::column().gap(1).w_fill())
+                                                    .children(|ui| {
+                                                        ui.text(&app.name).font_medium().truncate();
+                                                        ui.text(&app.subtitle)
+                                                            .text_sm()
+                                                            .muted()
+                                                            .truncate();
+                                                    });
                                             });
+
+                                        if is_selected {
+                                            ui.kbd("↵");
+                                        }
                                     });
 
-                                    if is_selected {
-                                        ui.kbd("↵");
-                                    }
-                                });
-
-                            if resp.hovered() {
-                                ui.set_cursor(CursorIcon::Pointer);
-                            }
-                            if resp.clicked() {
-                                clicked_idx = Some(idx);
-                            }
-                        });
+                                if resp.hovered() {
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                if resp.clicked() {
+                                    clicked_idx = Some(idx);
+                                }
+                            });
 
                     if std::mem::take(&mut self.need_scroll) && !self.results.is_empty() {
                         ui.scroll_to_row(&list_resp, self.selected);
@@ -744,23 +736,25 @@ impl Launcher {
                         .children(|ui| {
                             match &self.updater.state {
                                 UpdateState::Idle => {
-                                    ui.text(format!("当前 v{CURRENT_VERSION}")).text_sm().muted();
+                                    ui.text(format!("当前 v{CURRENT_VERSION}"))
+                                        .text_sm()
+                                        .muted();
                                 }
                                 UpdateState::Checking => {
-                                    ui.container(Style::row().gap(6).items_center())
-                                        .children(|ui| {
+                                    ui.container(Style::row().gap(6).items_center()).children(
+                                        |ui| {
                                             ui.spinner().size(12);
                                             ui.text("检查中…").text_sm().muted();
-                                        });
+                                        },
+                                    );
                                 }
                                 UpdateState::UpToDate => {
-                                    ui.container(Style::row().gap(6).items_center())
-                                        .children(|ui| {
-                                            ui.icon(IconName::Check)
-                                                .size(13)
-                                                .text_color(p.success);
+                                    ui.container(Style::row().gap(6).items_center()).children(
+                                        |ui| {
+                                            ui.icon(IconName::Check).size(13).text_color(p.success);
                                             ui.text("已是最新").text_sm().muted();
-                                        });
+                                        },
+                                    );
                                 }
                                 UpdateState::Available(info) => {
                                     ui.text(format!("发现新版本 v{}", info.version))
@@ -768,13 +762,12 @@ impl Launcher {
                                         .text_color(p.accent);
                                 }
                                 UpdateState::Downloading(ver) => {
-                                    ui.container(Style::row().gap(6).items_center())
-                                        .children(|ui| {
+                                    ui.container(Style::row().gap(6).items_center()).children(
+                                        |ui| {
                                             ui.spinner().size(12);
-                                            ui.text(format!("正在更新 v{ver}…"))
-                                                .text_sm()
-                                                .muted();
-                                        });
+                                            ui.text(format!("正在更新 v{ver}…")).text_sm().muted();
+                                        },
+                                    );
                                 }
                                 UpdateState::ReadyToRestart(ver) => {
                                     ui.text(format!("v{ver} 已就绪"))

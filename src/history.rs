@@ -44,10 +44,10 @@ impl History {
 
         let age = now_secs().saturating_sub(stats.last_used);
         let recency_bonus = match age {
-            0..=3_600 => 200,         // within 1 hour
-            3_601..=86_400 => 120,    // within 24 hours
-            86_401..=604_800 => 60,   // within 7 days
-            604_801..=2_592_000 => 20,// within 30 days
+            0..=3_600 => 200,          // within 1 hour
+            3_601..=86_400 => 120,     // within 24 hours
+            86_401..=604_800 => 60,    // within 7 days
+            604_801..=2_592_000 => 20, // within 30 days
             _ => 0,
         };
 
