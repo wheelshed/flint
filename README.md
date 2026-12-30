@@ -13,34 +13,20 @@
 
 ## 特性
 
-- **原生、轻量、不挑硬件**：Rust 原生编译的单个程序（下载包约 6 MB），没有 Electron 或浏览器运行时；空闲时不重绘、低内存占用、即按即应。纯 CPU 渲染意味着主力机上不抢显存、少踩显卡驱动坑，没有 GPU 加速的老旧电脑、虚拟机和云桌面也能流畅运行。
-- **搜索与切窗**：扫描 `.desktop` 应用与真实图标，支持应用名、命令、全拼及拼音首字母模糊匹配，按使用频率排序；回车优先切回已打开的窗口，避免重复启动，`Shift+Enter` 强制新开实例。
-- **剪贴板历史**：按 `Ctrl+Shift+V`（或搜索 `cb` / `剪贴板`）查看文本、链接、代码与 PNG 图片记录，支持双栏预览、分类过滤、固定与去重，自动跳过密码管理器敏感项。
-- **常驻即用**：单实例常驻系统托盘，支持浅/深色主题、自定义全局快捷键、XDG 开机自启，以及感知系统代理的 GitHub Releases 检查更新与热重启升级。
+- **轻量原生**：Rust 单文件编译，纯 CPU 渲染、无浏览器运行时，主力机与无 GPU 低配环境都能流畅运行。
+- **搜索与切窗**：模糊匹配应用名、命令与拼音，按频率排序；回车优先切回已开窗口，`Shift+Enter` 新开实例。
+- **剪贴板历史**：记录文本、链接、代码与 PNG 图片，支持双栏预览、分类过滤与固定，自动跳过密码管理器。
+- **常驻即用**：单实例托盘运行，支持浅/深色主题、自定义热键、开机自启与感知代理的内置更新。
 
 ## 安装
-
-预编译包支持 Linux `x86_64`，向下兼容至 `glibc 2.28+`（从 RHEL / AlmaLinux / Rocky 8、Debian 10、Ubuntu 18.10 到各类最新发行版均可直接运行）。全局快捷键、窗口切回与剪贴板监听目前基于 X11。
-
-### 用户目录安装（推荐，免 sudo，支持应用内更新）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wheelshed/flint/main/install.sh | sh
 ```
 
-也可通过 `FLINT_VERSION=v0.11.0` 安装指定版本。卸载：
+卸载运行 `~/.local/bin/flint --uninstall`。也提供 `.rpm` 与 `.tar.gz` 预编译包，见 [Releases](https://github.com/wheelshed/flint/releases/latest)。
 
-```bash
-~/.local/bin/flint --uninstall
-```
-
-### RPM 安装
-
-```bash
-curl -fsSL -o /tmp/flint.rpm \
-  https://github.com/wheelshed/flint/releases/latest/download/flint-linux-x86_64.rpm \
-  && sudo dnf install -y /tmp/flint.rpm && rm -f /tmp/flint.rpm
-```
+预编译包支持 Linux `x86_64`（`glibc 2.28+`）；全局快捷键、窗口切回与剪贴板监听基于 X11。
 
 ## 快捷键
 
@@ -51,15 +37,13 @@ curl -fsSL -o /tmp/flint.rpm \
 | `Enter` / `Shift+Enter` | 打开或切回已开窗口 / 强制新开 |
 | `Ctrl+Backspace`、`Alt+Backspace`、`Ctrl+W` | 删除前一个词 |
 | `Ctrl+Delete` / `Ctrl+U` / `Ctrl+L` | 删除后一个词 / 清空至行首 / 全选 |
-| `Ctrl+Shift+V` | 打开或关闭剪贴板历史（剪贴板内 `Ctrl+P` 固定、`Ctrl+D` 删除、`Tab` 切分类） |
+| `Ctrl+Shift+V` | 打开或关闭剪贴板历史（内含 `Ctrl+P` 固定、`Ctrl+D` 删除、`Tab` 切分类） |
 | `Ctrl+,` | 打开或关闭设置 |
 | `Ctrl+R` | 重新扫描应用与图标 |
 | `Esc` | 清空输入、返回或隐藏 |
 | `Ctrl+Q` | 退出 |
 
 ## 剪贴板与设置
-
-按 `Ctrl+Shift+V`（或在搜索框输入 `cb` / `剪贴板`）打开剪贴板历史，按 `Ctrl+,` 进入设置：
 
 <div align="center">
   <picture>
