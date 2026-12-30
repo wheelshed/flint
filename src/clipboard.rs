@@ -664,8 +664,11 @@ mod linux_watcher {
     fn capture_clipboard(conn: &RustConnection, win: Window, atoms: &Atoms) -> Option<ClipEvent> {
         let targets_raw = request_selection(conn, win, atoms, atoms.targets, 64 * 1024)?;
         let targets: Vec<Atom> = targets_raw
-            .chunks_exact(4)
-            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_ne_bytes)
             .collect();
 
         // Skip password manager secrets (KeePassXC / Bitwarden / KDE convention).
