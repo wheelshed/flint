@@ -49,11 +49,11 @@ const CLIP_ROW_PILL_H: f32 = 36.0;
 const CLIP_ICON_SIZE: f32 = 22.0;
 /// Switchblade `view_clipboard.blood`: fixed preview card height so metadata keeps breathing room above footer.
 const CLIP_PREVIEW_H: f32 = 216.0;
-/// Unified 4-step integer typography scale aligned with Forge (`render.rs`: 15/13/12/11)
-/// plus a 16px CJK-balanced command search bar.
+/// 4-step integer typography scale tuned for 1× Linux CJK legibility (matching CPUI's 14px Linux body)
+/// plus 16px search bar; 11px is reserved strictly for ASCII keycaps.
 const TYPE_HEADER: f32 = 16.0;
 const TYPE_TITLE: f32 = 15.0;
-const TYPE_ROW: f32 = 13.0;
+const TYPE_ROW: f32 = 14.0;
 const TYPE_META: f32 = 12.0;
 const TYPE_MICRO: f32 = 11.0;
 /// Switchblade `design.blood`: left split list column width in Clipboard History.
@@ -110,41 +110,41 @@ struct Palette {
 }
 
 impl Palette {
-    /// «Winc 夜航» — cool slate-blue dark ground (#1B1E24) with tinted-blue selection (#263857)
-    /// and OKLCH-balanced syntax colors.
+    /// «Winc 夜航» high-clarity dark calibration — keeps Winc's cool slate-blue identity and
+    /// OKLCH syntax hues while deepening surface anchors and raising text contrast for 1× LCDs.
     const DARK: Palette = Palette {
-        bg: Color::hex(0x1b1e24),
-        surface: Color::hex(0x15171c),
-        settings_card: Color::hex(0x23262c),
-        row_hover: Color::hex(0x26292f),
-        row_selected: Color::hex(0x263857),
-        pill_hover: Color::hex(0x26292f),
-        chip_active: Color::hex(0x23314a),
-        chip_active_border: Color::hex(0x335082),
-        clip_badge_bg: Color::hex(0x262a32),
-        clip_badge_sel_bg: Color::hex(0x314870),
-        clip_badge_fg: Color::hex(0xd4d8df),
-        kbd_bg: Color::hex(0x252931),
-        border: Color::hex(0x2e323a),
-        divider: Color::hex(0x2c3038),
-        text: Color::hex(0xd4d8df),
-        text_muted: Color::hex(0x959ca8),
-        text_dim: Color::hex(0x656c78),
-        accent: Color::hex(0x78aef2),
-        success: Color::hex(0x5fbfa0),
-        danger: Color::hex(0xf07f7f),
-        syn_kw: Color::hex(0xd7915c),
-        syn_type: Color::hex(0x6ddad6),
-        syn_str: Color::hex(0x75b18b),
-        syn_num: Color::hex(0xc28ec4),
-        syn_comment: Color::hex(0x7f8796),
+        bg: Color::hex(0x12151a),
+        surface: Color::hex(0x0d1015),
+        settings_card: Color::hex(0x1a1e26),
+        row_hover: Color::hex(0x1f242d),
+        row_selected: Color::hex(0x213a61),
+        pill_hover: Color::hex(0x222731),
+        chip_active: Color::hex(0x1e3354),
+        chip_active_border: Color::hex(0x3a5f99),
+        clip_badge_bg: Color::hex(0x212630),
+        clip_badge_sel_bg: Color::hex(0x2d4b7a),
+        clip_badge_fg: Color::hex(0xedf1f7),
+        kbd_bg: Color::hex(0x1f242d),
+        border: Color::hex(0x2c323e),
+        divider: Color::hex(0x272d38),
+        text: Color::hex(0xf1f4f9),
+        text_muted: Color::hex(0xb2bac8),
+        text_dim: Color::hex(0x8891a2),
+        accent: Color::hex(0x7eb6ff),
+        success: Color::hex(0x63d1ad),
+        danger: Color::hex(0xf58a8a),
+        syn_kw: Color::hex(0xe59d65),
+        syn_type: Color::hex(0x74e3df),
+        syn_str: Color::hex(0x82c499),
+        syn_num: Color::hex(0xd09bd2),
+        syn_comment: Color::hex(0x949eae),
         badge_tones: [
-            (Color::hex(0x86c5ee), Color::hex(0x1a1b1f)),
-            (Color::hex(0x9ad3a2), Color::hex(0x1a1b1f)),
-            (Color::hex(0xc4a8f2), Color::hex(0x1a1b1f)),
-            (Color::hex(0xf5b07e), Color::hex(0x1a1b1f)),
-            (Color::hex(0xf2949f), Color::hex(0x1a1b1f)),
-            (Color::hex(0x7dd3cb), Color::hex(0x1a1b1f)),
+            (Color::hex(0x86c5ee), Color::hex(0x14171d)),
+            (Color::hex(0x9ad3a2), Color::hex(0x14171d)),
+            (Color::hex(0xc4a8f2), Color::hex(0x14171d)),
+            (Color::hex(0xf5b07e), Color::hex(0x14171d)),
+            (Color::hex(0xf2949f), Color::hex(0x14171d)),
+            (Color::hex(0x7dd3cb), Color::hex(0x14171d)),
         ],
     };
 
@@ -815,7 +815,7 @@ impl Launcher {
             ui.container(Style::row().w_fill().h(22).px(SPINE_X).items_center())
                 .children(|ui| {
                     ui.text(section)
-                        .text_size(TYPE_MICRO)
+                        .text_size(TYPE_META)
                         .font_medium()
                         .text_color(p.text_muted);
                 });
@@ -1684,7 +1684,7 @@ impl Launcher {
                             // Row 1: Global Hotkey
                             card_row(ui, "全局快捷键", |ui| {
                                 if let Some(err) = &self.hotkey_error {
-                                    ui.text(err).text_size(TYPE_MICRO).text_color(p.danger);
+                                    ui.text(err).text_size(TYPE_META).text_color(p.danger);
                                 } else {
                                     let dot_color = match self.hotkey_status {
                                         HotkeyStatus::Active => p.success,
@@ -1813,7 +1813,7 @@ impl Launcher {
                                         UpdateState::Error(err) => (err.clone(), p.danger),
                                     };
                                     ui.text(status_sub)
-                                        .text_size(TYPE_MICRO)
+                                        .text_size(TYPE_META)
                                         .text_color(status_col);
                                 });
 
@@ -2667,18 +2667,19 @@ fn flint_themes() -> (Theme, Theme) {
     light.accent_foreground = Color::hex(0xffffff);
 
     let mut dark = Theme::dark()
-        .with_accent(Color::hex(0x3d6fc4))
+        .with_accent(Color::hex(0x3f78d8))
         .with_font_size(14.0);
     dark.background = Palette::DARK.bg;
     dark.foreground = Palette::DARK.text;
-    dark.surface = Color::hex(0x2b303a);
-    dark.muted = Color::hex(0x15171c);
+    dark.surface = Color::hex(0x232934);
+    dark.muted = Color::hex(0x0d1015);
     dark.muted_foreground = Palette::DARK.text_muted;
-    dark.secondary = Color::hex(0x2a2e37);
+    dark.secondary = Color::hex(0x232934);
     dark.secondary_foreground = Palette::DARK.text;
-    dark.border = Color::hex(0x343943);
-    dark.border_strong = Color::hex(0x434956);
+    dark.border = Color::hex(0x38404f);
+    dark.border_strong = Color::hex(0x4d576b);
     dark.accent_foreground = Color::hex(0xffffff);
+    dark.disabled_opacity = 0.62;
 
     (light, dark)
 }
@@ -3363,6 +3364,14 @@ mod tests {
                 ctx.frame(&mut target, &mut app);
                 ctx.frame(&mut target, &mut app);
                 save_snap(&target, &format!("assets/{name}-{suffix}.png"));
+
+                if let Ok(extra_dir) = std::env::var("FLINT_EXTRA_PREVIEWS") {
+                    let _ = std::fs::create_dir_all(&extra_dir);
+                    let mut target_1x =
+                        Offscreen::with_fonts(PANEL_W, PANEL_H, 1.0, &flint_fonts("")).expect("1x");
+                    ctx.frame(&mut target_1x, &mut app);
+                    save_snap(&target_1x, &format!("{extra_dir}/{name}-{suffix}-1x.png"));
+                }
             }
 
             if let Ok(extra_dir) = std::env::var("FLINT_EXTRA_PREVIEWS") {
