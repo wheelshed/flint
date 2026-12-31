@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,6 +11,8 @@ use serde::{Deserialize, Serialize};
 const MAX_ITEMS: usize = 200;
 /// Cap decoded preview bitmaps held in memory while browsing Clipboard History.
 const MAX_CACHED_BITMAPS: usize = 4;
+/// Covers the preview pane at 2×; copying still reads the original PNG from disk.
+const PREVIEW_EDGE: u32 = 768;
 /// Bound secret-pattern scanning to the leading 64 KB (Switchblade `CLIP_SECRET_SCAN_MAX_BYTES`).
 const SECRET_SCAN_MAX_BYTES: usize = 65_536;
 #[cfg(target_os = "linux")]
@@ -223,7 +226,11 @@ impl ClipboardStore {
         let next_id = items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
         let (tx, rx) = mpsc::channel();
         Self {
-            dir: std::env::temp_dir().join("flint-clip-test"),
+            dir: std::env::temp_dir().join(format!(
+                "flint-clip-test-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )),
             items,
             next_id,
             bitmaps: HashMap::new(),
@@ -259,6 +266,9 @@ impl ClipboardStore {
                 ClipEvent::Image(png) => changed |= self.record_image(png),
             }
         }
+        if changed {
+            self.save();
+        }
         changed
     }
 
@@ -279,7 +289,6 @@ impl ClipboardStore {
         {
             existing.copied_at = now;
             sort_items(&mut self.items);
-            self.save();
             return true;
         }
 
@@ -300,7 +309,6 @@ impl ClipboardStore {
         });
         sort_items(&mut self.items);
         self.evict_excess();
-        self.save();
         true
     }
 
@@ -321,7 +329,6 @@ impl ClipboardStore {
         {
             existing.copied_at = now;
             sort_items(&mut self.items);
-            self.save();
             return true;
         }
 
@@ -335,7 +342,10 @@ impl ClipboardStore {
         if ensure_private_dir(&self.dir).is_err() {
             return false;
         }
-        if write_private_file(&self.dir.join(&filename), &png).is_err() {
+        if private_file(&self.dir.join(&filename))
+            .and_then(|mut file| file.write_all(&png))
+            .is_err()
+        {
             return false;
         }
         self.items.push(ClipItem {
@@ -351,7 +361,6 @@ impl ClipboardStore {
         });
         sort_items(&mut self.items);
         self.evict_excess();
-        self.save();
         true
     }
 
@@ -393,7 +402,8 @@ impl ClipboardStore {
         ClipboardImage::from_png(bytes)
     }
 
-    pub fn bitmap_for(&mut self, item: &ClipItem) -> Option<&Bitmap> {
+    pub fn bitmap_for(&mut self, idx: usize) -> Option<Bitmap> {
+        let item = self.items.get(idx)?;
         if item.kind != ClipKind::Image {
             return None;
         }
@@ -404,10 +414,20 @@ impl ClipboardStore {
             }
             let file = item.image_file.as_ref()?;
             let bytes = fs::read(self.dir.join(file)).ok()?;
-            let bmp = Bitmap::from_png(&bytes).ok()?;
+            // Scale large screenshots down to preview resolution before caching in RAM.
+            let (w, h, pixels) = cpui_render::png::decode(&bytes, 64 * 1024 * 1024).ok()?;
+            let edge = w.max(h);
+            let bmp = if edge > PREVIEW_EDGE {
+                let scaled = |side: u32| ((side * PREVIEW_EDGE + edge / 2) / edge).max(1);
+                let size = (scaled(w), scaled(h));
+                let rgba = cpui_render::scale_rgba(&pixels, w, (0, 0, w, h), size);
+                Bitmap::from_rgba(size.0, size.1, rgba)?
+            } else {
+                Bitmap::from_rgba(w, h, pixels)?
+            };
             self.bitmaps.insert(id, bmp);
         }
-        self.bitmaps.get(&id)
+        self.bitmaps.get(&id).cloned()
     }
 
     /// Drops decoded preview bitmaps when leaving Clipboard History or hiding the window
@@ -436,14 +456,16 @@ impl ClipboardStore {
             return;
         }
         let path = self.dir.join("history.json");
-        if let Ok(json) = serde_json::to_string_pretty(&self.items) {
-            let tmp = self
-                .dir
-                .join(format!("history.json.tmp.{}", std::process::id()));
-            if write_private_file(&tmp, json.as_bytes()).is_ok() && fs::rename(&tmp, &path).is_err()
-            {
-                let _ = fs::remove_file(&tmp);
-            }
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        let Ok(file) = private_file(&tmp) else {
+            return;
+        };
+        let mut writer = BufWriter::new(file);
+        if serde_json::to_writer(&mut writer, &self.items).is_err()
+            || writer.flush().is_err()
+            || fs::rename(&tmp, &path).is_err()
+        {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
@@ -458,8 +480,7 @@ fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+fn private_file(path: &std::path::Path) -> std::io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -467,14 +488,13 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
+    let file = opts.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    Ok(())
+    Ok(file)
 }
 
 fn parse_png_size(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -995,6 +1015,37 @@ mod tests {
         assert!(store.record_text("first note".into()));
         assert_eq!(store.items.len(), 2);
         assert!(store.items[0].pinned);
+    }
+
+    #[test]
+    fn batched_history_keeps_original_png_and_bounds_preview() {
+        let mut store = ClipboardStore::from_items_for_test(Vec::new());
+        let image = resvg::tiny_skia::Pixmap::new(1920, 1080)
+            .unwrap()
+            .encode_png()
+            .unwrap();
+        store.tx.send(ClipEvent::Text("demo".into())).unwrap();
+        store.tx.send(ClipEvent::Image(image.clone())).unwrap();
+        assert!(store.poll());
+        let saved: Vec<ClipItem> =
+            serde_json::from_slice(&fs::read(store.dir.join("history.json")).unwrap()).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].image_size, Some((1920, 1080)));
+        assert_eq!(saved[1].text, "demo");
+        assert_eq!(store.bitmap_for(0).unwrap().size(), (768, 432));
+        assert_eq!(
+            store.load_image_for_copy(&saved[0]).unwrap().into_png(),
+            image
+        );
+        store.release_cached_bitmaps();
+        assert!(store.bitmaps.is_empty());
+        assert!(store.delete(saved[0].id));
+        assert!(
+            !store
+                .dir
+                .join(saved[0].image_file.as_ref().unwrap())
+                .exists()
+        );
     }
 
     #[test]

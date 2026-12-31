@@ -788,15 +788,9 @@ impl Launcher {
             if query_changed {
                 self.refilter();
             }
-
-            if !self.query.is_empty() {
-                ui.text(format!("{} 项", self.results.len()))
-                    .text_size(TYPE_META)
-                    .text_color(p.text_dim);
-            }
         });
 
-        if trigger_launch_selected {
+        if trigger_launch_selected && !self.results.is_empty() {
             self.launch_at(self.selected, shift_held, ui);
             return;
         }
@@ -1037,9 +1031,14 @@ impl Launcher {
                     }
                 }
                 _ => {
-                    ui.container(Style::row().h(28).pl(5).items_center())
+                    ui.container(Style::row().h(28).pl(5).gap(8).items_center())
                         .children(|ui| {
                             ui.icon(IconName::Flame).size(14).text_color(p.text_dim);
+                            if !self.query.is_empty() {
+                                ui.text(format!("{} 项", self.results.len()))
+                                    .text_size(TYPE_META)
+                                    .text_color(p.text_muted);
+                            }
                         });
                 }
             }
@@ -1260,11 +1259,10 @@ impl Launcher {
         });
 
         // 3. Split pane: 330px left list | 1px divider | right preview card + metadata
-        let selected_item = self
-            .clip_results
-            .get(self.clip_selected)
-            .and_then(|&idx| self.clipboard.items.get(idx))
-            .cloned();
+        let selected = self.clip_results.get(self.clip_selected).copied();
+        let bitmap = selected.and_then(|idx| self.clipboard.bitmap_for(idx));
+        let selected_item = selected.and_then(|idx| self.clipboard.items.get(idx));
+        let selected_id = selected_item.map(|item| item.id);
 
         ui.container(Style::row().w_fill().h_fill()).children(|ui| {
             // Left list column (`CLIP_SPLIT_X = 330`)
@@ -1433,7 +1431,7 @@ impl Launcher {
                     .gap(14),
             )
             .children(|ui| {
-                if let Some(item) = &selected_item {
+                if let Some(item) = selected_item {
                     // Preview card (Winc recessed surface with 8px card radius and 1px border)
                     ui.container(
                         Style::column()
@@ -1446,7 +1444,7 @@ impl Launcher {
                     )
                     .children(|ui| {
                         if item.kind == ClipKind::Image {
-                            if let Some(bmp) = self.clipboard.bitmap_for(item) {
+                            if let Some(bmp) = &bitmap {
                                 let (bw, bh) = bmp.size();
                                 let (bw, bh) = (bw as f32, bh as f32);
                                 let scale = (352.0_f32 / bw.max(1.0))
@@ -1479,21 +1477,28 @@ impl Launcher {
                                 });
                             }
                         } else {
-                            let preview: String = item.text.chars().take(6000).collect();
-                            ui.scroll()
-                                .scrollbar(Scrollbar::Never)
-                                .style(Style::column().w_fill().h_fill())
-                                .children(|ui| {
-                                    if item.kind == ClipKind::Code {
-                                        render_highlighted_code(ui, p, &preview);
-                                    } else {
-                                        ui.text(&preview)
-                                            .w_fill()
-                                            .text_size(TYPE_META)
-                                            .line_height(19)
-                                            .text_color(p.text);
-                                    }
-                                });
+                            let end = item
+                                .text
+                                .char_indices()
+                                .nth(6000)
+                                .map_or(item.text.len(), |(i, _)| i);
+                            let preview = &item.text[..end];
+                            ui.key(item.id, |ui| {
+                                ui.scroll()
+                                    .scrollbar(Scrollbar::Never)
+                                    .style(Style::column().w_fill().h_fill())
+                                    .children(|ui| {
+                                        if item.kind == ClipKind::Code {
+                                            render_highlighted_code(ui, p, preview);
+                                        } else {
+                                            ui.text(preview)
+                                                .w_fill()
+                                                .text_size(TYPE_META)
+                                                .line_height(19)
+                                                .text_color(p.text);
+                                        }
+                                    });
+                            });
                         }
                     });
 
@@ -1548,7 +1553,7 @@ impl Launcher {
 
             ui.container(Style::row().gap(10).items_center())
                 .children(|ui| {
-                    if let Some(item) = &selected_item {
+                    if let Some(item) = selected_item {
                         let pin_label = if item.pinned {
                             "取消固定"
                         } else {
@@ -1575,6 +1580,7 @@ impl Launcher {
             self.clip_filter = filter;
             self.clip_selected = 0;
             self.clip_need_scroll = true;
+            self.clip_need_focus = true;
             self.refilter_clips();
         } else if let Some(idx) = double_clicked_row {
             self.clip_selected = idx;
@@ -1584,20 +1590,20 @@ impl Launcher {
         } else if trigger_copy {
             self.copy_selected_clip(ui);
         } else if trigger_pin {
-            if let Some(item) = selected_item {
-                self.clipboard.toggle_pin(item.id);
+            if let Some(id) = selected_id {
+                self.clipboard.toggle_pin(id);
                 self.refilter_clips();
                 if let Some(new_pos) = self
                     .clip_results
                     .iter()
-                    .position(|&i| self.clipboard.items[i].id == item.id)
+                    .position(|&i| self.clipboard.items[i].id == id)
                 {
                     self.clip_selected = new_pos;
                     self.clip_need_scroll = true;
                 }
             }
-        } else if trigger_delete && let Some(item) = selected_item {
-            self.clipboard.delete(item.id);
+        } else if trigger_delete && let Some(id) = selected_id {
+            self.clipboard.delete(id);
             self.refilter_clips();
         }
     }
