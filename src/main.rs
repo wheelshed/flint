@@ -805,20 +805,20 @@ impl Launcher {
             empty_state(ui, p, IconName::Search, title, hint);
         } else {
             let query_trimmed = self.query.trim().to_lowercase();
-            if query_trimmed.is_empty() {
-                let section = if self.running_xids.is_empty() {
-                    "应用"
-                } else {
-                    "常用"
-                };
-                ui.container(Style::row().w_fill().h(22).px(SPINE_X).items_center())
-                    .children(|ui| {
-                        ui.text(section)
-                            .text_size(TYPE_MICRO)
-                            .font_medium()
-                            .text_color(p.text_dim);
-                    });
-            }
+            let section = if !query_trimmed.is_empty() {
+                "结果"
+            } else if self.running_xids.is_empty() {
+                "应用"
+            } else {
+                "常用"
+            };
+            ui.container(Style::row().w_fill().h(22).px(SPINE_X).items_center())
+                .children(|ui| {
+                    ui.text(section)
+                        .text_size(TYPE_MICRO)
+                        .font_medium()
+                        .text_color(p.text_muted);
+                });
 
             ui.container(Style::column().w_fill().h_fill().px(INSET_OUTER))
                 .children(|ui| {
@@ -1025,7 +1025,7 @@ impl Launcher {
                     }
                 }
                 _ => {
-                    ui.container(Style::row().h(28).pl(5).gap(8).items_center())
+                    ui.container(Style::row().h(28).pl(5).gap(6).items_center())
                         .children(|ui| {
                             ui.icon(IconName::Flame).size(14).text_color(p.text_dim);
                             if !self.query.is_empty() {
@@ -1126,6 +1126,7 @@ impl Launcher {
         }
 
         let mut go_back = false;
+        let mut clear_clip_query = false;
         let mut selected_filter: Option<ClipFilter> = None;
         let mut clicked_row: Option<usize> = None;
         let mut double_clicked_row: Option<usize> = None;
@@ -1140,7 +1141,7 @@ impl Launcher {
             Style::row()
                 .w_fill()
                 .h(HEADER_H)
-                .pl(10)
+                .pl(8)
                 .pr(SPINE_X)
                 .gap(8)
                 .items_center(),
@@ -1206,9 +1207,9 @@ impl Launcher {
         ui.container(
             Style::row()
                 .w_fill()
-                .h(30)
+                .h(34)
                 .px(SPINE_X)
-                .pb(6)
+                .pb(10)
                 .items_center()
                 .justify_between(),
         )
@@ -1249,7 +1250,7 @@ impl Launcher {
 
             ui.text(format!("{} 项", self.clip_results.len()))
                 .text_size(12)
-                .text_color(p.text_dim);
+                .text_color(p.text_muted);
         });
 
         // 3. Split pane when results exist; single centered empty state (no stray divider) otherwise
@@ -1478,13 +1479,13 @@ impl Launcher {
                         }
                     });
 
-                    // Quiet 2-column metadata rows (exact Switchblade pattern: muted label, crisp primary value)
+                    // Quiet 2-column metadata rows (exact Switchblade pattern: flush with preview card edges)
                     let type_val = if item.pinned {
                         format!("{} · 已固定", item.kind.label())
                     } else {
                         item.kind.label().to_string()
                     };
-                    ui.container(Style::column().w_fill().gap(8).px(1))
+                    ui.container(Style::column().w_fill().gap(9))
                         .children(|ui| {
                             clip_meta_row(ui, p, "类型", &type_val);
                             clip_meta_row(ui, p, "大小", &item.size_label());
@@ -1513,7 +1514,7 @@ impl Launcher {
         )
         .drag_window()
         .children(|ui| {
-            ui.container(Style::row().h(28).px(PAD_INNER).gap(6).items_center())
+            ui.container(Style::row().h(28).pl(6).pr(PAD_INNER).gap(6).items_center())
                 .children(|ui| {
                     ui.icon(IconName::Clipboard)
                         .size(13)
@@ -1538,6 +1539,10 @@ impl Launcher {
                         if footer_action(ui, p, "复制", &["↵"], None, Some(p.text)) {
                             trigger_copy = true;
                         }
+                    } else if !self.clip_query.is_empty() {
+                        if footer_action(ui, p, "清空", &["Esc"], None, None) {
+                            clear_clip_query = true;
+                        }
                     } else if footer_action(ui, p, "返回", &["Esc"], None, None) {
                         go_back = true;
                     }
@@ -1546,6 +1551,12 @@ impl Launcher {
 
         if go_back {
             self.back_to_search();
+        } else if clear_clip_query {
+            self.clip_query.clear();
+            self.clip_selected = 0;
+            self.clip_need_scroll = true;
+            self.clip_need_focus = true;
+            self.refilter_clips();
         } else if let Some(filter) = selected_filter {
             self.clip_filter = filter;
             self.clip_selected = 0;
@@ -1600,7 +1611,7 @@ impl Launcher {
             Style::row()
                 .w_fill()
                 .h(HEADER_H)
-                .pl(10)
+                .pl(8)
                 .pr(SPINE_X)
                 .items_center()
                 .justify_between(),
@@ -1638,7 +1649,7 @@ impl Launcher {
                 });
         });
 
-        // 2. Single-page Settings with Winc grouped cards (`r = 8`) & native CPUI controls
+        // 2. Single-page Settings with Winc grouped cards (`r = 8`) & balanced vertical breathing room
         ui.scroll()
             .scrollbar(Scrollbar::Never)
             .style(
@@ -1646,13 +1657,13 @@ impl Launcher {
                     .w_fill()
                     .h_fill()
                     .px(SPINE_X)
-                    .pt(2)
-                    .pb(8)
-                    .gap(16),
+                    .pt(8)
+                    .pb(12)
+                    .gap(18),
             )
             .children(|ui| {
                 // Section 1: 通用
-                ui.container(Style::column().w_fill().gap(6))
+                ui.container(Style::column().w_fill().gap(7))
                     .children(|ui| {
                         ui.container(Style::row().px(2)).children(|ui| {
                             ui.text("通用")
@@ -1664,7 +1675,7 @@ impl Launcher {
                         ui.container(
                             Style::column()
                                 .w_fill()
-                                .px(14)
+                                .px(16)
                                 .rounded(8)
                                 .bg(p.settings_card)
                                 .border(1, p.border),
@@ -1749,7 +1760,7 @@ impl Launcher {
                     });
 
                 // Section 2: 软件更新与网络
-                ui.container(Style::column().w_fill().gap(6))
+                ui.container(Style::column().w_fill().gap(7))
                     .children(|ui| {
                         ui.container(Style::row().px(2)).children(|ui| {
                             ui.text("软件更新与网络")
@@ -1761,7 +1772,7 @@ impl Launcher {
                         ui.container(
                             Style::column()
                                 .w_fill()
-                                .px(14)
+                                .px(16)
                                 .rounded(8)
                                 .bg(p.settings_card)
                                 .border(1, p.border),
@@ -1769,7 +1780,7 @@ impl Launcher {
                         .children(|ui| {
                             // Row 1: Two-line version + status + native CPUI action button
                             ui.container(
-                                Style::row().w_fill().h(52).items_center().justify_between(),
+                                Style::row().w_fill().h(56).items_center().justify_between(),
                             )
                             .children(|ui| {
                                 ui.container(Style::column().gap(2)).children(|ui| {
@@ -2310,7 +2321,7 @@ fn search_input_theme(ui: &Ui<'_>) -> Theme {
 }
 
 fn card_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
-    ui.container(Style::row().w_fill().h(40).items_center().justify_between())
+    ui.container(Style::row().w_fill().h(42).items_center().justify_between())
         .children(|ui| {
             ui.text(label).text_size(TYPE_ROW);
             ui.container(Style::row().gap(8).items_center())
