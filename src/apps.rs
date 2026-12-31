@@ -95,7 +95,7 @@ fn track_child(child: Child) {
 }
 
 pub fn load_apps() -> Vec<AppEntry> {
-    let locales = vec!["zh_CN".to_string(), "zh".to_string(), "en".to_string()];
+    let locales = preferred_locales();
     let entries = freedesktop_desktop_entry::desktop_entries(&locales);
     let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let current_exe_canon = std::env::current_exe()
@@ -113,6 +113,9 @@ pub fn load_apps() -> Vec<AppEntry> {
             continue;
         }
         if entry.no_display() || entry.hidden() {
+            continue;
+        }
+        if matches!(entry.type_(), Some(t) if t != "Application") {
             continue;
         }
         if !desktop_should_show(
@@ -175,12 +178,12 @@ pub fn load_apps() -> Vec<AppEntry> {
             .unwrap_or_else(|| bin_name.clone());
 
         let (name_py_full, name_py_init) = extract_pinyin(&name);
-        let (_, sub_py_init) = extract_pinyin(&subtitle);
+        let (sub_py_full, sub_py_init) = extract_pinyin(&subtitle);
 
         let id = entry.id().to_string();
         let name_key = format!("{name} {name_py_full} {name_py_init}");
         let cmd_key = format!("{bin_name} {id}");
-        let sub_key = format!("{subtitle} {sub_py_init}");
+        let sub_key = format!("{subtitle} {sub_py_full} {sub_py_init}");
 
         let icon_name = entry
             .icon()
@@ -306,6 +309,36 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     true
+}
+
+fn preferred_locales() -> Vec<String> {
+    let mut locales: Vec<String> = Vec::new();
+    let push = |locales: &mut Vec<String>, loc: &str| {
+        let loc = loc.trim();
+        if !loc.is_empty()
+            && !loc.eq_ignore_ascii_case("C")
+            && !loc.eq_ignore_ascii_case("POSIX")
+            && !locales.iter().any(|l| l == loc)
+        {
+            locales.push(loc.to_string());
+        }
+    };
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(raw) = std::env::var(key) {
+            let base = raw.split(['.', '@']).next().unwrap_or_default();
+            push(&mut locales, base);
+            if let Some((lang, _)) = base.split_once('_') {
+                push(&mut locales, lang);
+            }
+            if !locales.is_empty() {
+                break;
+            }
+        }
+    }
+    for fallback in ["zh_CN", "zh", "en"] {
+        push(&mut locales, fallback);
+    }
+    locales
 }
 
 fn extract_pinyin(input: &str) -> (String, String) {

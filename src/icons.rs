@@ -33,6 +33,7 @@ impl IconLoader {
         std::thread::spawn(move || {
             let (roots, pixmaps) = icon_roots();
             let themes = detect_icon_themes(&roots);
+            let search_dirs = collect_theme_search_dirs(&roots, &themes);
             let mut decoded: HashMap<String, Option<Bitmap>> = HashMap::new();
             let mut loaded_any = false;
 
@@ -40,7 +41,7 @@ impl IconLoader {
                 let bmp = decoded
                     .entry(icon_name.clone())
                     .or_insert_with(|| {
-                        resolve_icon_path(&icon_name, &roots, &pixmaps, &themes)
+                        resolve_icon_path(&icon_name, &search_dirs, &roots, &pixmaps)
                             .and_then(|p| decode_icon(&p))
                     })
                     .clone();
@@ -218,11 +219,70 @@ fn read_kde_icon_theme(path: &Path) -> Option<String> {
     None
 }
 
+struct ThemeSearchDirs {
+    png_dirs: Vec<PathBuf>,
+    svg_dirs: Vec<PathBuf>,
+}
+
+/// Pre-resolves existing theme icon subdirectories once per batch so resolving 100+ app icons
+/// does not repeat thousands of redundant `stat` syscalls on slow virtual filesystems.
+fn collect_theme_search_dirs(roots: &[PathBuf], themes: &[String]) -> Vec<ThemeSearchDirs> {
+    const PNG_SUBDIRS: [&str; 12] = [
+        "48x48/apps",
+        "64x64/apps",
+        "128x128/apps",
+        "32x32/apps",
+        "256x256/apps",
+        "48x48/categories",
+        "48x48/devices",
+        "48x48/places",
+        "64x64/places",
+        "apps/48",
+        "apps/64",
+        "apps/32",
+    ];
+    const SVG_SUBDIRS: [&str; 5] = [
+        "scalable/apps",
+        "scalable/categories",
+        "scalable/devices",
+        "scalable/places",
+        "apps/scalable",
+    ];
+
+    let mut result = Vec::new();
+    for theme in themes {
+        let mut png_dirs = Vec::new();
+        let mut svg_dirs = Vec::new();
+        for root in roots {
+            let theme_dir = root.join(theme);
+            if !theme_dir.is_dir() {
+                continue;
+            }
+            for sub in PNG_SUBDIRS {
+                let d = theme_dir.join(sub);
+                if d.is_dir() {
+                    png_dirs.push(d);
+                }
+            }
+            for sub in SVG_SUBDIRS {
+                let d = theme_dir.join(sub);
+                if d.is_dir() {
+                    svg_dirs.push(d);
+                }
+            }
+        }
+        if !png_dirs.is_empty() || !svg_dirs.is_empty() {
+            result.push(ThemeSearchDirs { png_dirs, svg_dirs });
+        }
+    }
+    result
+}
+
 fn resolve_icon_path(
     icon_name: &str,
+    search_dirs: &[ThemeSearchDirs],
     roots: &[PathBuf],
     pixmaps: &[PathBuf],
-    themes: &[String],
 ) -> Option<PathBuf> {
     let name = icon_name.trim();
     if name.is_empty() {
@@ -240,52 +300,27 @@ fn resolve_icon_path(
         .or_else(|| name.strip_suffix(".svg"))
         .unwrap_or(name);
 
-    let png_subdirs = [
-        "48x48/apps",
-        "64x64/apps",
-        "128x128/apps",
-        "32x32/apps",
-        "256x256/apps",
-        "48x48/categories",
-        "48x48/devices",
-        "48x48/places",
-        "64x64/places",
-        "apps/48",
-        "apps/64",
-        "apps/32",
-    ];
-    let svg_subdirs = [
-        "scalable/apps",
-        "scalable/categories",
-        "scalable/devices",
-        "scalable/places",
-        "apps/scalable",
-    ];
+    let png_name = format!("{stem}.png");
+    let svg_name = format!("{stem}.svg");
 
-    for theme in themes {
-        for root in roots {
-            let theme_dir = root.join(theme);
-            if !theme_dir.is_dir() {
-                continue;
+    for group in search_dirs {
+        for dir in &group.png_dirs {
+            let candidate = dir.join(&png_name);
+            if candidate.is_file() {
+                return Some(candidate);
             }
-            for sub in &png_subdirs {
-                let candidate = theme_dir.join(sub).join(format!("{stem}.png"));
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-            for sub in &svg_subdirs {
-                let candidate = theme_dir.join(sub).join(format!("{stem}.svg"));
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+        }
+        for dir in &group.svg_dirs {
+            let candidate = dir.join(&svg_name);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
 
     for dir in pixmaps.iter().chain(roots.iter()) {
-        for ext in ["png", "svg"] {
-            let candidate = dir.join(format!("{stem}.{ext}"));
+        for file in [&png_name, &svg_name] {
+            let candidate = dir.join(file);
             if candidate.is_file() {
                 return Some(candidate);
             }

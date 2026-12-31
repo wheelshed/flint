@@ -28,6 +28,10 @@ impl History {
         Self { path, entries }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn record(&mut self, id: &str) {
         let now = now_secs();
         let stats = self.entries.entry(id.to_string()).or_default();

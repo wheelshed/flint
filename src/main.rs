@@ -71,6 +71,13 @@ enum View {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchOrigin {
+    Name,
+    Cmd,
+    Sub,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HotkeyStatus {
     Active,
@@ -201,6 +208,7 @@ impl Palette {
 struct Launcher {
     instance: Option<SingleInstance>,
     shortcuts: Option<GlobalShortcuts>,
+    wakers_bound: bool,
     tray: Option<Tray>,
     tray_tried: bool,
     registered_hotkey: Option<Shortcut>,
@@ -229,7 +237,7 @@ struct Launcher {
     history: History,
     matcher: Matcher,
     query: String,
-    results: Vec<usize>,
+    results: Vec<(usize, MatchOrigin)>,
     selected: usize,
     need_focus: bool,
     need_scroll: bool,
@@ -275,6 +283,7 @@ impl Launcher {
         let mut launcher = Self {
             instance,
             shortcuts,
+            wakers_bound: false,
             tray: None,
             tray_tried: false,
             registered_hotkey,
@@ -570,11 +579,11 @@ impl Launcher {
 
     fn refilter(&mut self) {
         let q = self.query.trim();
-        let mut scored: Vec<(usize, u32)> = if q.is_empty() {
+        let mut scored: Vec<(usize, MatchOrigin, u32)> = if q.is_empty() {
             self.apps
                 .iter()
                 .enumerate()
-                .map(|(idx, app)| (idx, self.history.frecency(&app.id)))
+                .map(|(idx, app)| (idx, MatchOrigin::Name, self.history.frecency(&app.id)))
                 .collect()
         } else {
             // Tiered field scoring (Switchblade `results_rank.blood`):
@@ -590,7 +599,7 @@ impl Launcher {
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, app)| {
-                    let mut best: Option<u32> = None;
+                    let mut best: Option<(MatchOrigin, u32)> = None;
 
                     utf32_buf.clear();
                     if let Some(s) = pattern.score(
@@ -606,7 +615,10 @@ impl Launcher {
                         } else {
                             0
                         };
-                        best = Some(TIER_NAME.saturating_add(prefix).saturating_add(s));
+                        best = Some((
+                            MatchOrigin::Name,
+                            TIER_NAME.saturating_add(prefix).saturating_add(s),
+                        ));
                     }
 
                     if best.is_none() {
@@ -620,7 +632,10 @@ impl Launcher {
                             } else {
                                 0
                             };
-                            best = Some(TIER_CMD.saturating_add(prefix).saturating_add(s));
+                            best = Some((
+                                MatchOrigin::Cmd,
+                                TIER_CMD.saturating_add(prefix).saturating_add(s),
+                            ));
                         }
                     }
 
@@ -630,7 +645,7 @@ impl Launcher {
                             Utf32Str::new(&app.sub_key, &mut utf32_buf),
                             &mut self.matcher,
                         ) {
-                            best = Some(s);
+                            best = Some((MatchOrigin::Sub, s));
                         }
                     }
 
@@ -641,24 +656,27 @@ impl Launcher {
                         if let Some(s) = pattern
                             .score(Utf32Str::new(&combined, &mut utf32_buf), &mut self.matcher)
                         {
-                            best = Some(s);
+                            best = Some((MatchOrigin::Sub, s));
                         }
                     }
 
-                    let field_score = best?;
+                    let (origin, field_score) = best?;
                     let bonus = self.history.frecency(&app.id) / 4;
-                    Some((idx, field_score.saturating_add(bonus)))
+                    Some((idx, origin, field_score.saturating_add(bonus)))
                 })
                 .collect()
         };
 
-        scored.sort_by(|(a_idx, a_score), (b_idx, b_score)| {
+        scored.sort_by(|(a_idx, _, a_score), (b_idx, _, b_score)| {
             b_score
                 .cmp(a_score)
                 .then_with(|| self.apps[*a_idx].name.cmp(&self.apps[*b_idx].name))
         });
 
-        self.results = scored.into_iter().map(|(idx, _)| idx).collect();
+        self.results = scored
+            .into_iter()
+            .map(|(idx, origin, _)| (idx, origin))
+            .collect();
         self.selected = 0;
         self.need_scroll = true;
     }
@@ -674,7 +692,7 @@ impl Launcher {
     }
 
     fn launch_at(&mut self, result_idx: usize, force_new: bool, ui: &mut Ui<'_>) {
-        if let Some(&app_idx) = self.results.get(result_idx) {
+        if let Some(&(app_idx, _)) = self.results.get(result_idx) {
             let app = &self.apps[app_idx];
             if app.id == BUILTIN_CLIPBOARD_ID {
                 self.history.record(&app.id);
@@ -747,6 +765,7 @@ impl Launcher {
 
         let mut clicked_idx: Option<usize> = None;
         let mut trigger_launch_selected = submit;
+        let mut clear_query = false;
         let mut go_settings = false;
         let mut trigger_update = false;
         let mut trigger_restart = false;
@@ -783,7 +802,7 @@ impl Launcher {
             }
             let mut query_changed = !suppress_paste && input.changed();
             if let Some(cmd) = edit_cmd {
-                query_changed |= apply_input_edit_cmd(ui, &input, &mut self.query, cmd);
+                query_changed |= apply_input_edit_cmd(ui, &input, &self.query, cmd);
             }
             if query_changed {
                 self.refilter();
@@ -804,13 +823,12 @@ impl Launcher {
             };
             empty_state(ui, p, IconName::Search, title, hint);
         } else {
-            let query_trimmed = self.query.trim().to_lowercase();
-            let section = if !query_trimmed.is_empty() {
+            let section = if !self.query.trim().is_empty() {
                 "结果"
-            } else if self.running_xids.is_empty() {
-                "应用"
-            } else {
+            } else if !self.history.is_empty() || !self.running_xids.is_empty() {
                 "常用"
+            } else {
+                "应用"
             };
             ui.container(Style::row().w_fill().h(22).px(SPINE_X).items_center())
                 .children(|ui| {
@@ -828,15 +846,24 @@ impl Launcher {
                         .scrollbar(Scrollbar::Never)
                         .fill()
                         .show(|ui, idx| {
-                            let app = &self.apps[self.results[idx]];
+                            let (app_idx, origin) = self.results[idx];
+                            let app = &self.apps[app_idx];
                             let is_selected = idx == self.selected;
                             let is_running = self.running_xids.contains_key(&app.id);
                             let hover_armed = self.hover_armed;
                             let (badge_bg, badge_fg) = p.badge_colors(&app.id);
-                            // Keep list quiet like Switchblade/Tinycast: only show subtitle when
-                            // the user searched something not already obvious from the app name.
-                            let show_subtitle = !query_trimmed.is_empty()
-                                && !app.name_key.to_lowercase().contains(&query_trimmed);
+                            // Keep list quiet like Switchblade/Tinycast: only show a secondary
+                            // hint when the match came from command or description, showing the
+                            // exact field that explained why the row matched.
+                            let secondary_hint = match origin {
+                                MatchOrigin::Name => None,
+                                MatchOrigin::Cmd
+                                    if !app.bin_name.eq_ignore_ascii_case(&app.name) =>
+                                {
+                                    Some(app.bin_name.as_str())
+                                }
+                                MatchOrigin::Cmd | MatchOrigin::Sub => Some(app.subtitle.as_str()),
+                            };
 
                             let row_style = Style::row()
                                 .w_fill()
@@ -910,14 +937,14 @@ impl Launcher {
                                                                     .absolute()
                                                                     .left(0)
                                                                     .right(0)
-                                                                    .bottom(1.5)
+                                                                    .bottom(1)
                                                                     .justify_center(),
                                                             )
                                                             .children(|ui| {
                                                                 ui.container(
                                                                     Style::row()
-                                                                        .w(2.5)
-                                                                        .h(2.5)
+                                                                        .w(3)
+                                                                        .h(3)
                                                                         .rounded(1.5)
                                                                         .bg(p.text_muted),
                                                                 )
@@ -937,8 +964,8 @@ impl Launcher {
                                                         ui.text(&app.name)
                                                             .text_size(TYPE_ROW)
                                                             .text_color(p.text);
-                                                        if show_subtitle {
-                                                            ui.text(&app.subtitle)
+                                                        if let Some(hint) = secondary_hint {
+                                                            ui.text(hint)
                                                                 .text_size(TYPE_META)
                                                                 .text_color(p.text_muted)
                                                                 .truncate();
@@ -1015,7 +1042,9 @@ impl Launcher {
                     ui.container(Style::row().h(28).px(PAD_INNER).gap(6).items_center())
                         .children(|ui| {
                             ui.spinner().size(12);
-                            ui.text("正在更新…").text_size(12).text_color(p.text_muted);
+                            ui.text("正在更新…")
+                                .text_size(TYPE_META)
+                                .text_color(p.text_muted);
                         });
                 }
                 UpdateState::ReadyToRestart(ver) => {
@@ -1040,7 +1069,7 @@ impl Launcher {
             let selected_running = self
                 .results
                 .get(self.selected)
-                .and_then(|&i| self.apps.get(i))
+                .and_then(|&(i, _)| self.apps.get(i))
                 .is_some_and(|app| self.running_xids.contains_key(&app.id));
 
             ui.container(Style::row().gap(10).items_center())
@@ -1050,6 +1079,10 @@ impl Launcher {
                         if footer_action(ui, p, action_label, &["↵"], None, Some(p.text)) {
                             trigger_launch_selected = true;
                         }
+                    } else if !self.query.is_empty()
+                        && footer_action(ui, p, "清空", &["Esc"], None, None)
+                    {
+                        clear_query = true;
                     }
                     if footer_action(ui, p, "设置", &["Ctrl", ","], None, None) {
                         go_settings = true;
@@ -1057,7 +1090,11 @@ impl Launcher {
                 });
         });
 
-        if go_settings {
+        if clear_query {
+            self.query.clear();
+            self.refilter();
+            self.need_focus = true;
+        } else if go_settings {
             self.open_settings();
         } else if trigger_update {
             if let UpdateState::Available(info) = self.updater.state.clone() {
@@ -1086,9 +1123,12 @@ impl Launcher {
         let move_up = ui.take_key(Key::Up) || ui.shortcut_pressed(Shortcut::new('k').ctrl());
         let page_down = ui.take_key(Key::PageDown);
         let page_up = ui.take_key(Key::PageUp);
+        let shift_held = ui.input().shift;
         let cycle_filter = ui.take_key(Key::Tab);
+        let back_on_empty = self.clip_query.is_empty() && ui.take_key(Key::Backspace);
         let pin_shortcut = ui.shortcut_pressed(Shortcut::new('p').ctrl());
         let delete_shortcut = ui.shortcut_pressed(Shortcut::new('d').ctrl());
+        let copy_shortcut = ui.input().shortcuts.contains(&Shortcut::new('c').ctrl());
         let submit = ui.take_key(Key::Enter);
         let escape = ui.take_key(Key::Escape);
         let edit_cmd = capture_input_edit_cmd(ui);
@@ -1107,8 +1147,17 @@ impl Launcher {
             self.disarm_hover(pointer);
         }
 
+        if back_on_empty {
+            self.back_to_search();
+            return;
+        }
+
         if cycle_filter {
-            self.clip_filter = self.clip_filter.next();
+            self.clip_filter = if shift_held {
+                self.clip_filter.prev()
+            } else {
+                self.clip_filter.next()
+            };
             self.clip_selected = 0;
             self.clip_need_scroll = true;
             self.refilter_clips();
@@ -1187,9 +1236,17 @@ impl Launcher {
             if std::mem::take(&mut self.clip_need_focus) {
                 ui.focus(&input);
             }
+            // Ctrl+C copies the selected clip unless the user has text selected in the search box.
+            if copy_shortcut
+                && ui
+                    .text_selection(&input)
+                    .is_none_or(|sel| sel.range().is_empty())
+            {
+                trigger_copy = true;
+            }
             let mut changed = !suppress_paste && input.changed();
             if let Some(cmd) = edit_cmd {
-                changed |= apply_input_edit_cmd(ui, &input, &mut self.clip_query, cmd);
+                changed |= apply_input_edit_cmd(ui, &input, &self.clip_query, cmd);
             }
             if changed {
                 self.clip_selected = 0;
@@ -1233,7 +1290,7 @@ impl Launcher {
                             .children_with_response(|ui| {
                                 let t = ui
                                     .text(filter.label())
-                                    .text_size(12)
+                                    .text_size(TYPE_META)
                                     .text_color(if active { p.text } else { p.text_muted });
                                 if active {
                                     t.font_medium();
@@ -1249,7 +1306,7 @@ impl Launcher {
                 });
 
             ui.text(format!("{} 项", self.clip_results.len()))
-                .text_size(12)
+                .text_size(TYPE_META)
                 .text_color(p.text_muted);
         });
 
@@ -1424,8 +1481,11 @@ impl Launcher {
                             if let Some(bmp) = &bitmap {
                                 let (bw, bh) = bmp.size();
                                 let (bw, bh) = (bw as f32, bh as f32);
-                                let scale = (352.0_f32 / bw.max(1.0))
-                                    .min(186.0_f32 / bh.max(1.0))
+                                // Exact inner box inside preview card:
+                                // w = PANEL_W(750) - border(2) - CLIP_SPLIT_X(330) - div(1) - pl(16) - pr(19) - p(16)*2 = 350
+                                // h = CLIP_PREVIEW_H(216) - border(2) - p(16)*2 = 182
+                                let scale = (350.0_f32 / bw.max(1.0))
+                                    .min(182.0_f32 / bh.max(1.0))
                                     .min(1.0_f32);
                                 let dw = (bw * scale).max(24.0);
                                 let dh = (bh * scale).max(24.0);
@@ -1449,7 +1509,7 @@ impl Launcher {
                                 )
                                 .children(|ui| {
                                     ui.text("图片无法加载")
-                                        .text_size(12.5)
+                                        .text_size(TYPE_META)
                                         .text_color(p.text_muted);
                                 });
                             }
@@ -1457,12 +1517,12 @@ impl Launcher {
                             let end = item
                                 .text
                                 .char_indices()
-                                .nth(6000)
+                                .nth(4000)
                                 .map_or(item.text.len(), |(i, _)| i);
                             let preview = &item.text[..end];
                             ui.key(item.id, |ui| {
                                 ui.scroll()
-                                    .scrollbar(Scrollbar::Never)
+                                    .scrollbar(Scrollbar::Hover)
                                     .style(Style::column().w_fill().h_fill())
                                     .children(|ui| {
                                         if item.kind == ClipKind::Code {
@@ -1487,9 +1547,15 @@ impl Launcher {
                     };
                     ui.container(Style::column().w_fill().gap(9))
                         .children(|ui| {
-                            clip_meta_row(ui, p, "类型", &type_val);
-                            clip_meta_row(ui, p, "大小", &item.size_label());
-                            clip_meta_row(ui, p, "时间", &item.relative_time());
+                            if let Some(host) = item.link_host() {
+                                clip_meta_row(ui, p, "域名", host);
+                                clip_meta_row(ui, p, "类型", &type_val);
+                                clip_meta_row(ui, p, "时间", &item.relative_time());
+                            } else {
+                                clip_meta_row(ui, p, "类型", &type_val);
+                                clip_meta_row(ui, p, "大小", &item.size_label());
+                                clip_meta_row(ui, p, "时间", &item.relative_time());
+                            }
                         });
                 });
             });
@@ -1519,7 +1585,9 @@ impl Launcher {
                     ui.icon(IconName::Clipboard)
                         .size(13)
                         .text_color(p.text_muted);
-                    ui.text("剪贴板").text_size(12).text_color(p.text_muted);
+                    ui.text("剪贴板")
+                        .text_size(TYPE_META)
+                        .text_color(p.text_muted);
                 });
 
             ui.container(Style::row().gap(10).items_center())
@@ -1686,24 +1754,42 @@ impl Launcher {
                                 if let Some(err) = &self.hotkey_error {
                                     ui.text(err).text_size(TYPE_META).text_color(p.danger);
                                 } else {
-                                    let dot_color = match self.hotkey_status {
-                                        HotkeyStatus::Active => p.success,
-                                        HotkeyStatus::Taken => p.danger,
-                                        HotkeyStatus::Unavailable => p.text_dim,
+                                    let (dot_color, dot_tip) = match self.hotkey_status {
+                                        HotkeyStatus::Active => (p.success, "全局快捷键已生效"),
+                                        HotkeyStatus::Taken => (p.danger, "快捷键已被其他程序占用"),
+                                        HotkeyStatus::Unavailable => {
+                                            (p.text_dim, "当前桌面不支持全局快捷键")
+                                        }
                                     };
-                                    ui.container(Style::row().w(5).h(5).rounded(2.5).bg(dot_color))
-                                        .children(|_| {});
+                                    let (_, dot_resp) = ui
+                                        .container(Style::row().w(6).h(6).rounded(3).bg(dot_color))
+                                        .children_with_response(|_| {});
+                                    if dot_resp.hovered() {
+                                        ui.tooltip(&dot_resp, dot_tip);
+                                    }
                                 }
-                                let resp = ui
-                                    .text_input(&mut self.hotkey_draft)
-                                    .placeholder("alt-space")
-                                    .small()
-                                    .w(148)
-                                    .response();
+                                let mut input_theme = ui.theme();
+                                if self.hotkey_error.is_some() {
+                                    input_theme.border = p.danger;
+                                    input_theme.border_strong = p.danger;
+                                    input_theme.ring = p.danger.alpha(0.35);
+                                }
+                                let resp = ui.with_theme(input_theme, |ui| {
+                                    ui.text_input(&mut self.hotkey_draft)
+                                        .placeholder("alt-space")
+                                        .small()
+                                        .w(148)
+                                        .response()
+                                });
+                                let mut edited = resp.changed();
                                 if resp.focused()
                                     && let Some(cmd) = edit_cmd
                                 {
-                                    apply_input_edit_cmd(ui, &resp, &mut self.hotkey_draft, cmd);
+                                    edited |=
+                                        apply_input_edit_cmd(ui, &resp, &self.hotkey_draft, cmd);
+                                }
+                                if edited {
+                                    self.hotkey_error = None;
                                 }
                                 if resp.submitted() {
                                     apply_draft = true;
@@ -1726,19 +1812,24 @@ impl Launcher {
 
                             inset_divider(ui, p);
 
-                            // Row 2: Appearance (native CPUI segmented control)
+                            // Row 2: Appearance (native CPUI segmented control with recessed dark track)
                             card_row(ui, "外观模式", |ui| {
                                 let mut mode = self.config.theme;
-                                if ui
-                                    .segmented(&mut mode)
-                                    .small()
-                                    .aria_label("外观模式")
-                                    .children(|g| {
-                                        g.item(ThemeMode::System, "跟随系统");
-                                        g.item(ThemeMode::Light, "浅色");
-                                        g.item(ThemeMode::Dark, "深色");
-                                    })
-                                {
+                                let mut seg_theme = ui.theme();
+                                if seg_theme.is_dark() {
+                                    seg_theme.muted = p.surface;
+                                }
+                                let changed = ui.with_theme(seg_theme, |ui| {
+                                    ui.segmented(&mut mode)
+                                        .small()
+                                        .aria_label("外观模式")
+                                        .children(|g| {
+                                            g.item(ThemeMode::System, "跟随系统");
+                                            g.item(ThemeMode::Light, "浅色");
+                                            g.item(ThemeMode::Dark, "深色");
+                                        })
+                                });
+                                if changed {
                                     self.config.theme = mode;
                                     self.config.save();
                                     ui.set_appearance(mode.into());
@@ -1751,7 +1842,12 @@ impl Launcher {
                             card_row(ui, "开机自启", |ui| {
                                 ui.container(Style::row().w(36).items_center())
                                     .children(|ui| {
-                                        if ui.switch(&mut self.autostart, "").response().changed() {
+                                        if ui
+                                            .switch(&mut self.autostart, "")
+                                            .aria_label("开机自启")
+                                            .response()
+                                            .changed()
+                                        {
                                             install::set_autostart(self.autostart);
                                         }
                                     });
@@ -1829,10 +1925,10 @@ impl Launcher {
                                         }
                                     }
                                     UpdateState::Checking => {
-                                        ui.button("检查中…").outline().small().disabled(true);
+                                        ui.button("检查中…").outline().small().loading(true);
                                     }
                                     UpdateState::Downloading(_) => {
-                                        ui.button("下载中…").outline().small().disabled(true);
+                                        ui.button("下载中…").outline().small().loading(true);
                                     }
                                     _ => {
                                         if ui.button("检查更新").outline().small().clicked() {
@@ -1850,7 +1946,12 @@ impl Launcher {
                                     let mut auto_on = self.config.update_mode == UpdateMode::Auto;
                                     ui.container(Style::row().w(36).items_center()).children(
                                         |ui| {
-                                            if ui.switch(&mut auto_on, "").response().changed() {
+                                            if ui
+                                                .switch(&mut auto_on, "")
+                                                .aria_label("自动静默更新")
+                                                .response()
+                                                .changed()
+                                            {
                                                 let mode = if auto_on {
                                                     UpdateMode::Auto
                                                 } else {
@@ -1893,7 +1994,7 @@ impl Launcher {
                                 if resp.focused()
                                     && let Some(cmd) = edit_cmd
                                 {
-                                    apply_input_edit_cmd(ui, &resp, &mut self.proxy_draft, cmd);
+                                    apply_input_edit_cmd(ui, &resp, &self.proxy_draft, cmd);
                                 }
                                 if resp.submitted() {
                                     apply_proxy = true;
@@ -2052,8 +2153,17 @@ impl App for Launcher {
             }
         }
 
+        if !self.wakers_bound {
+            self.wakers_bound = true;
+            if let Some(instance) = &self.instance {
+                instance.wake_with(waker.clone());
+            }
+            if let Some(shortcuts) = &self.shortcuts {
+                shortcuts.wake_with(waker.clone());
+            }
+        }
+
         if let Some(instance) = &self.instance {
-            instance.wake_with(waker.clone());
             for activation in instance.activations() {
                 toggle = true;
                 if let Some(tok) = activation.activation_token() {
@@ -2063,7 +2173,6 @@ impl App for Launcher {
         }
 
         if let Some(shortcuts) = &self.shortcuts {
-            shortcuts.wake_with(waker);
             for event in shortcuts.events() {
                 if let Event::Pressed(_) = event {
                     toggle = true;
@@ -2196,7 +2305,7 @@ fn capture_input_edit_cmd(ui: &mut Ui<'_>) -> Option<InputEditCmd> {
 fn apply_input_edit_cmd(
     ui: &mut Ui<'_>,
     input: &cpui::Response,
-    text: &mut String,
+    text: &str,
     cmd: InputEditCmd,
 ) -> bool {
     let sel = ui
@@ -2217,8 +2326,7 @@ fn apply_input_edit_cmd(
             if del_end == 0 {
                 return false;
             }
-            text.drain(0..del_end);
-            ui.select_text(input, 0..0);
+            ui.replace_text(input, 0..del_end, "");
             true
         }
         InputEditCmd::DeleteWordBack => {
@@ -2230,9 +2338,7 @@ fn apply_input_edit_cmd(
             if range.is_empty() {
                 return false;
             }
-            let caret = range.start;
-            text.drain(range);
-            ui.select_text(input, caret..caret);
+            ui.replace_text(input, range, "");
             true
         }
         InputEditCmd::DeleteWordForward => {
@@ -2244,9 +2350,7 @@ fn apply_input_edit_cmd(
             if range.is_empty() {
                 return false;
             }
-            let caret = range.start;
-            text.drain(range);
-            ui.select_text(input, caret..caret);
+            ui.replace_text(input, range, "");
             true
         }
     }
@@ -2665,6 +2769,8 @@ fn flint_themes() -> (Theme, Theme) {
     light.border = Color::hex(0xd9dce2);
     light.border_strong = Color::hex(0xcbd0d9);
     light.accent_foreground = Color::hex(0xffffff);
+    light.danger = Palette::LIGHT.danger;
+    light.success = Palette::LIGHT.success;
 
     let mut dark = Theme::dark()
         .with_accent(Color::hex(0x3f78d8))
@@ -2672,13 +2778,17 @@ fn flint_themes() -> (Theme, Theme) {
     dark.background = Palette::DARK.bg;
     dark.foreground = Palette::DARK.text;
     dark.surface = Color::hex(0x232934);
-    dark.muted = Color::hex(0x0d1015);
+    // Keep `muted` slightly lighter than `surface` (matching CPUI's `Theme::dark`) so Outline
+    // and Ghost buttons lift on hover instead of darkening; Segmented overrides its track locally.
+    dark.muted = Color::hex(0x2c3341);
     dark.muted_foreground = Palette::DARK.text_muted;
     dark.secondary = Color::hex(0x232934);
     dark.secondary_foreground = Palette::DARK.text;
     dark.border = Color::hex(0x38404f);
     dark.border_strong = Color::hex(0x4d576b);
     dark.accent_foreground = Color::hex(0xffffff);
+    dark.danger = Palette::DARK.danger;
+    dark.success = Palette::DARK.success;
     dark.disabled_opacity = 0.62;
 
     (light, dark)
@@ -2868,14 +2978,14 @@ mod tests {
                 id: "noisy-desc".into(),
                 name: "System Monitor".into(),
                 subtitle: "Check Google Chrome memory usage".into(),
-                bin_name: "sysmon".into(),
+                bin_name: "htop".into(),
                 icon_name: None,
                 startup_wm_class: None,
-                exec: vec!["sysmon".into()],
+                exec: vec!["htop".into()],
                 working_dir: None,
                 terminal: false,
                 name_key: "System Monitor".into(),
-                cmd_key: "sysmon".into(),
+                cmd_key: "htop".into(),
                 sub_key: "Check Google Chrome memory usage".into(),
             },
         ];
@@ -2883,6 +2993,7 @@ mod tests {
         let mut app = Launcher {
             instance: None,
             shortcuts: None,
+            wakers_bound: true,
             tray: None,
             tray_tried: true,
             registered_hotkey: None,
@@ -2911,7 +3022,7 @@ mod tests {
             history: History::default(),
             matcher: Matcher::new(Config::DEFAULT),
             query: String::new(),
-            results: vec![0, 1],
+            results: vec![(0, MatchOrigin::Name), (1, MatchOrigin::Name)],
             selected: 0,
             need_focus: true,
             need_scroll: false,
@@ -2935,17 +3046,23 @@ mod tests {
         ctx.frame(&mut target, &mut app);
 
         assert_eq!(app.query, "wx");
-        assert_eq!(app.results, vec![1]);
+        assert_eq!(app.results, vec![(1, MatchOrigin::Name)]);
 
-        // Title match must outrank description-only match.
+        // Title match must outrank description-only match and tag its match origin accurately.
         app.query = "chrome".into();
         app.refilter();
-        assert_eq!(app.results.first().copied(), Some(0));
+        assert_eq!(app.results.first().copied(), Some((0, MatchOrigin::Name)));
+        assert_eq!(app.results.get(1).copied(), Some((2, MatchOrigin::Sub)));
+
+        // Command-only match tags MatchOrigin::Cmd.
+        app.query = "htop".into();
+        app.refilter();
+        assert_eq!(app.results, vec![(2, MatchOrigin::Cmd)]);
 
         // Multi-token cross-field query ("wechat 通讯") still matches.
         app.query = "wechat 通讯".into();
         app.refilter();
-        assert_eq!(app.results, vec![1]);
+        assert_eq!(app.results, vec![(1, MatchOrigin::Sub)]);
     }
 
     #[test]
@@ -2960,6 +3077,7 @@ mod tests {
         let mut app = Launcher {
             instance: None,
             shortcuts: None,
+            wakers_bound: true,
             tray: None,
             tray_tried: true,
             registered_hotkey: None,
@@ -3035,6 +3153,19 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.view, View::Clipboard);
         assert_eq!(app.clip_query, "");
+
+        // Shift+Tab cycles filters backward; Tab cycles forward.
+        ctx.input = Input::default();
+        ctx.input.shift = true;
+        ctx.input.keys.push(Key::Tab);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.clip_filter, ClipFilter::Images);
+
+        // Backspace on an empty clipboard query returns to Search (Switchblade `app_back.blood`).
+        ctx.input = Input::default();
+        ctx.input.keys.push(Key::Backspace);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.view, View::Search);
     }
 
     #[test]
@@ -3292,6 +3423,7 @@ mod tests {
             let mut app = Launcher {
                 instance: None,
                 shortcuts: None,
+                wakers_bound: true,
                 tray: None,
                 tray_tried: true,
                 registered_hotkey: None,
@@ -3323,7 +3455,7 @@ mod tests {
                 history: History::default(),
                 matcher: Matcher::new(Config::DEFAULT),
                 query: String::new(),
-                results: (0..10).collect(),
+                results: (0..10).map(|i| (i, MatchOrigin::Name)).collect(),
                 selected: 1,
                 need_focus: view == View::Search,
                 need_scroll: false,

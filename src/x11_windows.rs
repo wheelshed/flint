@@ -244,7 +244,12 @@ pub fn activate_window(xid: u32) -> bool {
         EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
         active_ev,
     );
-    sent.is_ok() && conn.flush().is_ok()
+    let ok = sent.is_ok() && conn.flush().is_ok();
+    if ok {
+        // Round-trip sync so the X server processes the ClientMessage before the socket drops.
+        let _ = conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+    }
+    ok
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -79,6 +79,16 @@ impl ClipFilter {
         }
     }
 
+    pub fn prev(self) -> Self {
+        match self {
+            ClipFilter::All => ClipFilter::Images,
+            ClipFilter::Pinned => ClipFilter::All,
+            ClipFilter::Links => ClipFilter::Pinned,
+            ClipFilter::Code => ClipFilter::Links,
+            ClipFilter::Images => ClipFilter::Code,
+        }
+    }
+
     pub fn matches(self, item: &ClipItem) -> bool {
         match self {
             ClipFilter::All => true,
@@ -98,13 +108,17 @@ pub struct ClipItem {
     pub image_file: Option<String>,
     pub image_size: Option<(u32, u32)>,
     pub byte_len: usize,
+    #[serde(default)]
+    pub line_count: usize,
+    #[serde(default)]
+    pub char_count: usize,
     pub hash: u64,
     pub pinned: bool,
     pub copied_at: u64,
 }
 
 impl ClipItem {
-    /// Single-line title shown in the left list column.
+    /// Single-line title shown in the left list column (bounded scan so huge clips stay O(1)).
     pub fn list_title(&self) -> String {
         if self.kind == ClipKind::Image {
             if let Some((w, h)) = self.image_size {
@@ -112,8 +126,8 @@ impl ClipItem {
             }
             return "图片".to_string();
         }
-        let collapsed: String = self
-            .text
+        let scan_end = self.text.floor_char_boundary(self.text.len().min(1024));
+        let collapsed: String = self.text[..scan_end]
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
@@ -127,6 +141,24 @@ impl ClipItem {
         }
     }
 
+    /// Hostname extracted from a `ClipKind::Link` URL (Switchblade `view_clipboard.blood`).
+    pub fn link_host(&self) -> Option<&str> {
+        if self.kind != ClipKind::Link {
+            return None;
+        }
+        let trimmed = self.text.trim();
+        let after_scheme = trimmed.split_once("://")?.1;
+        let authority = after_scheme.split(['/', '?', '#']).next()?;
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = if host_port.starts_with('[') {
+            host_port.split_once(']')?.0.trim_start_matches('[')
+        } else {
+            host_port.split(':').next()?
+        };
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        (!host.is_empty()).then_some(host)
+    }
+
     pub fn size_label(&self) -> String {
         if self.kind == ClipKind::Image {
             let kb = format_bytes(self.byte_len);
@@ -135,8 +167,16 @@ impl ClipItem {
             }
             return kb;
         }
-        let lines = self.text.lines().count().max(1);
-        let chars = self.text.chars().count();
+        let lines = if self.line_count > 0 {
+            self.line_count
+        } else {
+            self.text.lines().count().max(1)
+        };
+        let chars = if self.char_count > 0 {
+            self.char_count
+        } else {
+            self.text.chars().count()
+        };
         if lines > 1 {
             format!("{lines} 行 · {chars} 字符")
         } else {
@@ -205,6 +245,12 @@ impl ClipboardStore {
                 !it.text.trim().is_empty()
             }
         });
+        for it in &mut items {
+            if it.kind != ClipKind::Image && (it.line_count == 0 || it.char_count == 0) {
+                it.line_count = it.text.lines().count().max(1);
+                it.char_count = it.text.chars().count();
+            }
+        }
         sort_items(&mut items);
         let next_id = items.iter().map(|i| i.id).max().unwrap_or(0) + 1;
         let (tx, rx) = mpsc::channel();
@@ -285,7 +331,7 @@ impl ClipboardStore {
         if let Some(existing) = self
             .items
             .iter_mut()
-            .find(|it| it.kind != ClipKind::Image && it.hash == hash)
+            .find(|it| it.kind != ClipKind::Image && it.hash == hash && it.text == text)
         {
             existing.copied_at = now;
             sort_items(&mut self.items);
@@ -294,6 +340,8 @@ impl ClipboardStore {
 
         let kind = classify_text(&text);
         let byte_len = text.len();
+        let line_count = text.lines().count().max(1);
+        let char_count = text.chars().count();
         let id = self.next_id;
         self.next_id += 1;
         self.items.push(ClipItem {
@@ -303,6 +351,8 @@ impl ClipboardStore {
             image_file: None,
             image_size: None,
             byte_len,
+            line_count,
+            char_count,
             hash,
             pinned: false,
             copied_at: now,
@@ -355,6 +405,8 @@ impl ClipboardStore {
             image_file: Some(filename),
             image_size: Some(size),
             byte_len: png.len(),
+            line_count: 0,
+            char_count: 0,
             hash,
             pinned: false,
             copied_at: now,
@@ -676,6 +728,7 @@ mod linux_watcher {
         clipboard: Atom,
         targets: Atom,
         utf8_string: Atom,
+        text_plain_utf8: Atom,
         string: Atom,
         image_png: Atom,
         incr: Atom,
@@ -683,6 +736,8 @@ mod linux_watcher {
         timestamp: Atom,
         kde_secret: Atom,
         concealed_secret: Atom,
+        ns_concealed: Atom,
+        ns_transient: Atom,
     }
 
     impl Atoms {
@@ -698,6 +753,7 @@ mod linux_watcher {
                 clipboard: get(b"CLIPBOARD")?,
                 targets: get(b"TARGETS")?,
                 utf8_string: get(b"UTF8_STRING")?,
+                text_plain_utf8: get(b"text/plain;charset=utf-8")?,
                 string: AtomEnum::STRING.into(),
                 image_png: get(b"image/png")?,
                 incr: get(b"INCR")?,
@@ -705,6 +761,8 @@ mod linux_watcher {
                 timestamp: get(b"TIMESTAMP")?,
                 kde_secret: get(b"x-kde-passwordManagerHint")?,
                 concealed_secret: get(b"application/x-nspasteboard-concealed")?,
+                ns_concealed: get(b"org.nspasteboard.ConcealedType")?,
+                ns_transient: get(b"org.nspasteboard.TransientType")?,
             })
         }
     }
@@ -836,8 +894,12 @@ mod linux_watcher {
             .map(u32::from_ne_bytes)
             .collect();
 
-        // Skip password manager secrets (KeePassXC / Bitwarden / KDE / concealed convention).
-        if targets.contains(&atoms.kde_secret) || targets.contains(&atoms.concealed_secret) {
+        // Skip password manager secrets (KeePassXC / Bitwarden / KDE / NSPasteboard conventions).
+        if targets.contains(&atoms.kde_secret)
+            || targets.contains(&atoms.concealed_secret)
+            || targets.contains(&atoms.ns_concealed)
+            || targets.contains(&atoms.ns_transient)
+        {
             return None;
         }
 
@@ -857,6 +919,8 @@ mod linux_watcher {
 
         let text_target = if targets.contains(&atoms.utf8_string) {
             Some(atoms.utf8_string)
+        } else if targets.contains(&atoms.text_plain_utf8) {
+            Some(atoms.text_plain_utf8)
         } else if targets.contains(&atoms.string) {
             Some(atoms.string)
         } else {
@@ -890,7 +954,9 @@ mod linux_watcher {
                 return None;
             }
             match conn.poll_for_event().ok()? {
-                Some(Event::SelectionNotify(ev)) if ev.selection == atoms.clipboard => {
+                Some(Event::SelectionNotify(ev))
+                    if ev.selection == atoms.clipboard && ev.target == target =>
+                {
                     if ev.property == x11rb::NONE {
                         return None;
                     }
@@ -994,6 +1060,12 @@ mod tests {
         );
         assert_eq!(classify_text("git log --oneline -n 20"), ClipKind::Code);
         assert_eq!(classify_text("今天下午三点开会"), ClipKind::Text);
+
+        let mut store = ClipboardStore::from_items_for_test(Vec::new());
+        store.record_text("https://www.github.com:443/wheelshed/flint?tab=readme".into());
+        assert_eq!(store.items[0].link_host(), Some("github.com"));
+        assert_eq!(ClipFilter::All.prev(), ClipFilter::Images);
+        assert_eq!(ClipFilter::Images.next(), ClipFilter::All);
     }
 
     #[test]

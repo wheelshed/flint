@@ -225,9 +225,17 @@ fn download_and_replace_tarball(
         .parent()
         .ok_or_else(|| "无效的程序目录".to_string())?;
 
-    let tmp_dir = std::env::temp_dir().join(format!("flint-update-{}", std::process::id()));
+    let base_tmp = dirs::cache_dir()
+        .map(|d| d.join("flint"))
+        .unwrap_or_else(std::env::temp_dir);
+    let tmp_dir = base_tmp.join(format!("update-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|_| "创建临时目录失败".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700));
+    }
 
     let result = (|| -> Result<String, String> {
         let tar_path = tmp_dir.join(ASSET_TARBALL);
