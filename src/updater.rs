@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -34,19 +35,34 @@ pub struct ReleaseInfo {
     pub rpm_sha256_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStage {
+    Downloading,
+    Verifying,
+    Installing,
+}
+
 #[derive(Debug, Clone)]
 pub enum UpdateState {
     Idle,
     Checking,
     UpToDate,
     Available(ReleaseInfo),
-    Downloading(String),
+    Downloading {
+        version: String,
+        progress: Option<u8>,
+        stage: DownloadStage,
+    },
     ReadyToRestart(String),
     Error(String),
 }
 
 pub enum UpdateMsg {
     Checked(Result<Option<ReleaseInfo>, String>),
+    Progress {
+        progress: Option<u8>,
+        stage: DownloadStage,
+    },
     Installed(Result<String, String>),
 }
 
@@ -56,6 +72,7 @@ pub struct Updater {
     pub kind: InstallKind,
     pub state: UpdateState,
     last_checked: Option<SystemTime>,
+    last_available: Option<ReleaseInfo>,
 }
 
 impl Updater {
@@ -67,7 +84,12 @@ impl Updater {
             kind,
             state: UpdateState::Idle,
             last_checked: None,
+            last_available: None,
         }
+    }
+
+    pub fn retry_available(&self) -> Option<ReleaseInfo> {
+        self.last_available.clone()
     }
 
     pub fn supports_silent_auto(&self) -> bool {
@@ -80,7 +102,7 @@ impl Updater {
             self.state,
             UpdateState::Checking
                 | UpdateState::Available(_)
-                | UpdateState::Downloading(_)
+                | UpdateState::Downloading { .. }
                 | UpdateState::ReadyToRestart(_)
         ) {
             return;
@@ -99,7 +121,9 @@ impl Updater {
     pub fn start_check(&mut self, custom_proxy: String, waker: Waker) {
         if matches!(
             self.state,
-            UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::ReadyToRestart(_)
+            UpdateState::Checking
+                | UpdateState::Downloading { .. }
+                | UpdateState::ReadyToRestart(_)
         ) {
             return;
         }
@@ -117,19 +141,30 @@ impl Updater {
     pub fn start_download(&mut self, info: ReleaseInfo, custom_proxy: String, waker: Waker) {
         if matches!(
             self.state,
-            UpdateState::Downloading(_) | UpdateState::ReadyToRestart(_)
+            UpdateState::Downloading { .. } | UpdateState::ReadyToRestart(_)
         ) {
             return;
         }
+        self.last_available = Some(info.clone());
         let version = info.version.clone();
         let kind = self.kind;
-        self.state = UpdateState::Downloading(version);
+        self.state = UpdateState::Downloading {
+            version,
+            progress: Some(0),
+            stage: DownloadStage::Downloading,
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let proxy_cfg = proxy::resolve(&custom_proxy);
+            let report = |progress: Option<u8>, stage: DownloadStage| {
+                let _ = tx.send(UpdateMsg::Progress { progress, stage });
+                waker.wake();
+            };
             let res = match kind {
-                InstallKind::UserWritable => download_and_replace_tarball(&info, &proxy_cfg),
-                InstallKind::SystemPackage => download_and_install_rpm(&info, &proxy_cfg),
+                InstallKind::UserWritable => {
+                    download_and_replace_tarball(&info, &proxy_cfg, &report)
+                }
+                InstallKind::SystemPackage => download_and_install_rpm(&info, &proxy_cfg, &report),
             };
             let _ = tx.send(UpdateMsg::Installed(res));
             waker.wake();
@@ -142,6 +177,7 @@ impl Updater {
             changed = true;
             match msg {
                 UpdateMsg::Checked(Ok(Some(info))) => {
+                    self.last_available = Some(info.clone());
                     if auto_download && self.supports_silent_auto() {
                         self.start_download(info, custom_proxy.to_string(), waker.clone());
                     } else {
@@ -149,10 +185,22 @@ impl Updater {
                     }
                 }
                 UpdateMsg::Checked(Ok(None)) => {
+                    self.last_available = None;
                     self.state = UpdateState::UpToDate;
                 }
                 UpdateMsg::Checked(Err(err)) => {
                     self.state = UpdateState::Error(err);
+                }
+                UpdateMsg::Progress { progress, stage } => {
+                    if let UpdateState::Downloading {
+                        progress: cur_pct,
+                        stage: cur_stage,
+                        ..
+                    } = &mut self.state
+                    {
+                        *cur_pct = progress;
+                        *cur_stage = stage;
+                    }
                 }
                 UpdateMsg::Installed(Ok(ver)) => {
                     self.state = UpdateState::ReadyToRestart(ver);
@@ -212,9 +260,25 @@ fn fetch_latest_release(proxy_cfg: &ProxyConfig) -> Result<Option<ReleaseInfo>, 
     }))
 }
 
+fn create_private_update_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base_tmp = dirs::cache_dir()
+        .map(|d| d.join("flint"))
+        .unwrap_or_else(std::env::temp_dir);
+    let tmp_dir = base_tmp.join(format!("{prefix}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|_| "创建临时目录失败".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(tmp_dir)
+}
+
 fn download_and_replace_tarball(
     info: &ReleaseInfo,
     proxy_cfg: &ProxyConfig,
+    on_progress: &dyn Fn(Option<u8>, DownloadStage),
 ) -> Result<String, String> {
     let tarball_url = info
         .tarball_url
@@ -225,28 +289,20 @@ fn download_and_replace_tarball(
         .parent()
         .ok_or_else(|| "无效的程序目录".to_string())?;
 
-    let base_tmp = dirs::cache_dir()
-        .map(|d| d.join("flint"))
-        .unwrap_or_else(std::env::temp_dir);
-    let tmp_dir = base_tmp.join(format!("update-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir).map_err(|_| "创建临时目录失败".to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700));
-    }
+    let tmp_dir = create_private_update_dir("update")?;
 
     let result = (|| -> Result<String, String> {
         let tar_path = tmp_dir.join(ASSET_TARBALL);
-        curl_download(tarball_url, &tar_path, proxy_cfg)?;
+        curl_download_with_progress(tarball_url, &tar_path, proxy_cfg, on_progress)?;
 
         if let Some(sha_url) = &info.sha256_url {
+            on_progress(Some(100), DownloadStage::Verifying);
             let sha_path = tmp_dir.join(ASSET_SHA256);
             curl_download(sha_url, &sha_path, proxy_cfg)?;
             verify_sha256(&tmp_dir, &sha_path)?;
         }
 
+        on_progress(Some(100), DownloadStage::Installing);
         let untar = Command::new("tar")
             .args(["-xzf", ASSET_TARBALL])
             .current_dir(&tmp_dir)
@@ -282,26 +338,30 @@ fn download_and_replace_tarball(
     result
 }
 
-fn download_and_install_rpm(info: &ReleaseInfo, proxy_cfg: &ProxyConfig) -> Result<String, String> {
+fn download_and_install_rpm(
+    info: &ReleaseInfo,
+    proxy_cfg: &ProxyConfig,
+    on_progress: &dyn Fn(Option<u8>, DownloadStage),
+) -> Result<String, String> {
     let rpm_url = info
         .rpm_url
         .as_deref()
         .ok_or_else(|| "缺少 RPM 安装包".to_string())?;
 
-    let tmp_dir = std::env::temp_dir().join(format!("flint-rpm-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir).map_err(|_| "创建临时目录失败".to_string())?;
+    let tmp_dir = create_private_update_dir("rpm")?;
 
     let result = (|| -> Result<String, String> {
         let rpm_path = tmp_dir.join(ASSET_RPM);
-        curl_download(rpm_url, &rpm_path, proxy_cfg)?;
+        curl_download_with_progress(rpm_url, &rpm_path, proxy_cfg, on_progress)?;
 
         if let Some(sha_url) = &info.rpm_sha256_url {
+            on_progress(Some(100), DownloadStage::Verifying);
             let sha_path = tmp_dir.join(ASSET_RPM_SHA256);
             curl_download(sha_url, &sha_path, proxy_cfg)?;
             verify_sha256(&tmp_dir, &sha_path)?;
         }
 
+        on_progress(Some(100), DownloadStage::Installing);
         let rpm_str = rpm_path.to_str().unwrap_or_default();
         let status = Command::new("pkexec")
             .args(["dnf", "install", "-y", rpm_str])
@@ -344,6 +404,79 @@ fn curl_download(url: &str, dest: &Path, proxy_cfg: &ProxyConfig) -> Result<(), 
         return Err(describe_curl_error(status.code()));
     }
     Ok(())
+}
+
+fn curl_download_with_progress(
+    url: &str,
+    dest: &Path,
+    proxy_cfg: &ProxyConfig,
+    on_progress: &dyn Fn(Option<u8>, DownloadStage),
+) -> Result<(), String> {
+    let mut cmd = Command::new("curl");
+    proxy_cfg.apply_to(&mut cmd);
+    let mut child = cmd
+        .args([
+            "-fSL",
+            "--progress-bar",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "180",
+            "-o",
+        ])
+        .arg(dest)
+        .arg(url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "未找到 curl".to_string())?;
+
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut buf = [0u8; 256];
+        let mut line = Vec::with_capacity(128);
+        let mut last_pct: Option<u8> = None;
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\r' || b == b'\n' {
+                    if !line.is_empty() {
+                        let text = String::from_utf8_lossy(&line);
+                        if let Some(pct) = parse_curl_progress(&text) {
+                            // Guard against GitHub 302 redirect flashing `100.0%` on a 0-byte body.
+                            let written = fs::metadata(dest).map_or(0, |m| m.len());
+                            if (pct < 100 || written > 0) && last_pct != Some(pct) {
+                                last_pct = Some(pct);
+                                on_progress(Some(pct), DownloadStage::Downloading);
+                            }
+                        }
+                        line.clear();
+                    }
+                } else if line.len() < 256 {
+                    line.push(b);
+                }
+            }
+        }
+    }
+
+    let status = child.wait().map_err(|_| "下载失败".to_string())?;
+    if !status.success() {
+        return Err(describe_curl_error(status.code()));
+    }
+    Ok(())
+}
+
+fn parse_curl_progress(line: &str) -> Option<u8> {
+    let token = line
+        .split_whitespace()
+        .rev()
+        .find(|tok| tok.ends_with('%'))?;
+    let num = token.trim_end_matches('%').parse::<f32>().ok()?;
+    if !num.is_finite() {
+        return None;
+    }
+    Some(num.clamp(0.0, 100.0).round() as u8)
 }
 
 fn describe_curl_error(code: Option<i32>) -> String {
@@ -460,4 +593,20 @@ fn spawn_relaunch_waiter(start_hidden: bool) -> std::io::Result<()> {
     }
     cmd.spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_curl_progress;
+
+    #[test]
+    fn parses_curl_progress_bar_percentages() {
+        assert_eq!(parse_curl_progress("##### 42.3%"), Some(42));
+        assert_eq!(
+            parse_curl_progress("#################### 100.0%"),
+            Some(100)
+        );
+        assert_eq!(parse_curl_progress("0.4%"), Some(0));
+        assert_eq!(parse_curl_progress("no percent here"), None);
+    }
 }

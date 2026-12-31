@@ -25,7 +25,7 @@ use clipboard::{ClipFilter, ClipKind, ClipboardStore};
 use config::{AppConfig, ThemeMode, UpdateMode};
 use history::History;
 use install::{APP_ID, InstallKind};
-use updater::{CURRENT_VERSION, UpdateState, Updater};
+use updater::{CURRENT_VERSION, DownloadStage, UpdateState, Updater};
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/flint-64.png");
 const BUILTIN_CLIPBOARD_ID: &str = "flint:clipboard";
@@ -159,8 +159,8 @@ impl Palette {
     /// and high-contrast ink syntax colors.
     const LIGHT: Palette = Palette {
         bg: Color::hex(0xfbfbfc),
-        surface: Color::hex(0xf3f4f6),
-        settings_card: Color::hex(0xf3f4f6),
+        surface: Color::hex(0xf5f6f8),
+        settings_card: Color::hex(0xf5f6f8),
         row_hover: Color::hex(0xf0f1f4),
         row_selected: Color::hex(0xdae3f5),
         pill_hover: Color::hex(0xedeef2),
@@ -170,8 +170,8 @@ impl Palette {
         clip_badge_sel_bg: Color::hex(0xc7d7f0),
         clip_badge_fg: Color::hex(0x5c6370),
         kbd_bg: Color::hex(0xeeeff3),
-        border: Color::hex(0xe2e4e8),
-        divider: Color::hex(0xe5e6ea),
+        border: Color::hex(0xe4e6eb),
+        divider: Color::hex(0xebedf1),
         text: Color::hex(0x24272e),
         text_muted: Color::hex(0x5c6370),
         text_dim: Color::hex(0x9aa0ab),
@@ -1033,25 +1033,98 @@ impl Launcher {
         .children(|ui| {
             match &self.updater.state {
                 UpdateState::Available(info) => {
-                    let label = format!("v{} 可用 · 更新", info.version);
-                    if footer_action(ui, p, &label, &[], Some(IconName::Download), Some(p.accent)) {
-                        trigger_update = true;
-                    }
-                }
-                UpdateState::Downloading(_) => {
-                    ui.container(Style::row().h(28).px(PAD_INNER).gap(6).items_center())
+                    let label = format!("更新 v{}", info.version);
+                    ui.container(Style::row().pl(6).items_center())
                         .children(|ui| {
-                            ui.spinner().size(12);
-                            ui.text("正在更新…")
-                                .text_size(TYPE_META)
-                                .text_color(p.text_muted);
+                            if footer_update_pill(
+                                ui,
+                                p,
+                                &label,
+                                IconName::Download,
+                                false,
+                                &format!("发现新版本 v{}，点击下载更新", info.version),
+                            ) {
+                                trigger_update = true;
+                            }
+                        });
+                }
+                UpdateState::Downloading {
+                    version,
+                    progress,
+                    stage,
+                } => {
+                    let (label, tip) = match stage {
+                        DownloadStage::Downloading => match progress {
+                            Some(pct) => (
+                                format!("下载 {pct}%"),
+                                format!("正在下载 v{version}（{pct}%）"),
+                            ),
+                            None => ("下载中…".to_string(), format!("正在下载 v{version}…")),
+                        },
+                        DownloadStage::Verifying => (
+                            "校验中…".to_string(),
+                            format!("正在校验 v{version} SHA-256"),
+                        ),
+                        DownloadStage::Installing => {
+                            ("安装中…".to_string(), format!("正在安装 v{version}"))
+                        }
+                    };
+                    ui.container(Style::row().pl(6).items_center())
+                        .children(|ui| {
+                            if *stage == DownloadStage::Downloading
+                                && let Some(pct) = *progress
+                            {
+                                let mut pt = ui.theme();
+                                pt.font_size = TYPE_META;
+                                ui.with_theme(pt, |ui| {
+                                    update_progress_button(ui, p, 84.0, 24.0, pct, &label, &tip);
+                                });
+                            } else {
+                                let (_, resp) = ui
+                                    .container(
+                                        Style::row()
+                                            .h(24)
+                                            .px(9)
+                                            .gap(6)
+                                            .rounded(6)
+                                            .bg(p.surface)
+                                            .border(1, p.border)
+                                            .items_center(),
+                                    )
+                                    .children_with_response(|ui| {
+                                        ui.spinner().size(11);
+                                        ui.text(&label)
+                                            .text_size(TYPE_META)
+                                            .text_color(p.text_muted);
+                                    });
+                                if resp.hovered() {
+                                    ui.tooltip(&resp, &tip);
+                                }
+                            }
                         });
                 }
                 UpdateState::ReadyToRestart(ver) => {
-                    let label = format!("v{ver} 已就绪 · 重启");
-                    if footer_action(ui, p, &label, &[], Some(IconName::Check), Some(p.success)) {
-                        trigger_restart = true;
-                    }
+                    ui.container(Style::row().pl(6).items_center())
+                        .children(|ui| {
+                            if footer_update_pill(
+                                ui,
+                                p,
+                                "重启更新",
+                                IconName::Refresh,
+                                true,
+                                &format!("v{ver} 已就绪，点击重启生效"),
+                            ) {
+                                trigger_restart = true;
+                            }
+                        });
+                }
+                UpdateState::Error(err) if self.updater.retry_available().is_some() => {
+                    ui.container(Style::row().pl(6).items_center())
+                        .children(|ui| {
+                            if footer_retry_pill(ui, p, err) {
+                                trigger_update = true;
+                            }
+                        });
                 }
                 _ => {
                     ui.container(Style::row().h(28).pl(5).gap(6).items_center())
@@ -1097,7 +1170,11 @@ impl Launcher {
         } else if go_settings {
             self.open_settings();
         } else if trigger_update {
-            if let UpdateState::Available(info) = self.updater.state.clone() {
+            let info = match &self.updater.state {
+                UpdateState::Available(info) => Some(info.clone()),
+                _ => self.updater.retry_available(),
+            };
+            if let Some(info) = info {
                 self.updater
                     .start_download(info, self.config.proxy.clone(), ui.waker());
             }
@@ -1717,302 +1794,370 @@ impl Launcher {
                 });
         });
 
-        // 2. Single-page Settings with Winc grouped cards (`r = 8`) & balanced vertical breathing room
-        ui.scroll()
-            .scrollbar(Scrollbar::Never)
-            .style(
-                Style::column()
-                    .w_fill()
-                    .h_fill()
-                    .px(SPINE_X)
-                    .pt(8)
-                    .pb(12)
-                    .gap(18),
-            )
-            .children(|ui| {
-                // Section 1: 通用
-                ui.container(Style::column().w_fill().gap(7))
-                    .children(|ui| {
-                        ui.container(Style::row().px(2)).children(|ui| {
-                            ui.text("通用")
-                                .text_size(TYPE_META)
-                                .font_semibold()
-                                .text_color(p.text_muted);
-                        });
-
-                        ui.container(
-                            Style::column()
-                                .w_fill()
-                                .px(16)
-                                .rounded(8)
-                                .bg(p.settings_card)
-                                .border(1, p.border),
-                        )
+        // 2. Single-page Settings: Winc 28px controls, symmetrical 3-row cards, generous margins
+        let ctrl_theme = settings_ctrl_theme(ui);
+        ui.with_theme(ctrl_theme, |ui| {
+            ui.scroll()
+                .scrollbar(Scrollbar::Never)
+                .style(
+                    Style::column()
+                        .w_fill()
+                        .h_fill()
+                        .px(28)
+                        .pt(8)
+                        .pb(10)
+                        .gap(18),
+                )
+                .children(|ui| {
+                    // Section 1: 通用
+                    ui.container(Style::column().w_fill().gap(7))
                         .children(|ui| {
-                            // Row 1: Global Hotkey
-                            card_row(ui, "全局快捷键", |ui| {
-                                if let Some(err) = &self.hotkey_error {
-                                    ui.text(err).text_size(TYPE_META).text_color(p.danger);
-                                } else {
-                                    let (dot_color, dot_tip) = match self.hotkey_status {
-                                        HotkeyStatus::Active => (p.success, "全局快捷键已生效"),
-                                        HotkeyStatus::Taken => (p.danger, "快捷键已被其他程序占用"),
-                                        HotkeyStatus::Unavailable => {
-                                            (p.text_dim, "当前桌面不支持全局快捷键")
-                                        }
-                                    };
-                                    let (_, dot_resp) = ui
-                                        .container(Style::row().w(6).h(6).rounded(3).bg(dot_color))
-                                        .children_with_response(|_| {});
-                                    if dot_resp.hovered() {
-                                        ui.tooltip(&dot_resp, dot_tip);
-                                    }
-                                }
-                                let mut input_theme = ui.theme();
-                                if self.hotkey_error.is_some() {
-                                    input_theme.border = p.danger;
-                                    input_theme.border_strong = p.danger;
-                                    input_theme.ring = p.danger.alpha(0.35);
-                                }
-                                let resp = ui.with_theme(input_theme, |ui| {
-                                    ui.text_input(&mut self.hotkey_draft)
-                                        .placeholder("alt-space")
-                                        .small()
-                                        .w(148)
-                                        .response()
-                                });
-                                let mut edited = resp.changed();
-                                if resp.focused()
-                                    && let Some(cmd) = edit_cmd
-                                {
-                                    edited |=
-                                        apply_input_edit_cmd(ui, &resp, &self.hotkey_draft, cmd);
-                                }
-                                if edited {
-                                    self.hotkey_error = None;
-                                }
-                                if resp.submitted() {
-                                    apply_draft = true;
-                                }
-                                let valid = parse_global_hotkey(self.hotkey_draft.trim()).is_some();
-                                let unchanged = self
-                                    .hotkey_draft
-                                    .trim()
-                                    .eq_ignore_ascii_case(&self.config.hotkey);
-                                if ui
-                                    .button("应用")
-                                    .outline()
-                                    .small()
-                                    .disabled(!valid || unchanged)
-                                    .clicked()
-                                {
-                                    apply_draft = true;
-                                }
+                            ui.container(Style::row().px(2)).children(|ui| {
+                                ui.text("通用")
+                                    .text_size(TYPE_META)
+                                    .font_semibold()
+                                    .text_color(p.text_muted);
                             });
 
-                            inset_divider(ui, p);
-
-                            // Row 2: Appearance (native CPUI segmented control with recessed dark track)
-                            card_row(ui, "外观模式", |ui| {
-                                let mut mode = self.config.theme;
-                                let mut seg_theme = ui.theme();
-                                if seg_theme.is_dark() {
-                                    seg_theme.muted = p.surface;
-                                }
-                                let changed = ui.with_theme(seg_theme, |ui| {
-                                    ui.segmented(&mut mode)
-                                        .small()
-                                        .aria_label("外观模式")
-                                        .children(|g| {
-                                            g.item(ThemeMode::System, "跟随系统");
-                                            g.item(ThemeMode::Light, "浅色");
-                                            g.item(ThemeMode::Dark, "深色");
-                                        })
-                                });
-                                if changed {
-                                    self.config.theme = mode;
-                                    self.config.save();
-                                    ui.set_appearance(mode.into());
-                                }
-                            });
-
-                            inset_divider(ui, p);
-
-                            // Row 3: Launch at login
-                            card_row(ui, "开机自启", |ui| {
-                                ui.container(Style::row().w(36).items_center())
-                                    .children(|ui| {
-                                        if ui
-                                            .switch(&mut self.autostart, "")
-                                            .aria_label("开机自启")
-                                            .response()
-                                            .changed()
-                                        {
-                                            install::set_autostart(self.autostart);
-                                        }
-                                    });
-                            });
-                        });
-                    });
-
-                // Section 2: 软件更新与网络
-                ui.container(Style::column().w_fill().gap(7))
-                    .children(|ui| {
-                        ui.container(Style::row().px(2)).children(|ui| {
-                            ui.text("软件更新与网络")
-                                .text_size(TYPE_META)
-                                .font_semibold()
-                                .text_color(p.text_muted);
-                        });
-
-                        ui.container(
-                            Style::column()
-                                .w_fill()
-                                .px(16)
-                                .rounded(8)
-                                .bg(p.settings_card)
-                                .border(1, p.border),
-                        )
-                        .children(|ui| {
-                            // Row 1: Two-line version + status + native CPUI action button
                             ui.container(
-                                Style::row().w_fill().h(56).items_center().justify_between(),
+                                Style::column()
+                                    .w_fill()
+                                    .px(16)
+                                    .rounded(8)
+                                    .bg(p.settings_card)
+                                    .border(1, p.border),
                             )
                             .children(|ui| {
-                                ui.container(Style::column().gap(2)).children(|ui| {
-                                    ui.text(format!("Flint v{CURRENT_VERSION}"))
-                                        .text_size(TYPE_ROW)
-                                        .font_semibold()
-                                        .text_color(p.text);
-                                    let (status_sub, status_col) = match &self.updater.state {
-                                        UpdateState::Idle => (
-                                            "从 GitHub Releases 检查更新".to_string(),
-                                            p.text_muted,
-                                        ),
-                                        UpdateState::Checking => {
-                                            ("正在连接 GitHub…".to_string(), p.text_muted)
+                                // Row 1: Global Hotkey
+                                card_row(ui, "全局快捷键", |ui| {
+                                    if let Some(err) = &self.hotkey_error {
+                                        ui.text(err).text_size(TYPE_META).text_color(p.danger);
+                                    } else {
+                                        let (dot_color, dot_tip) = match self.hotkey_status {
+                                            HotkeyStatus::Active => (p.success, "全局快捷键已生效"),
+                                            HotkeyStatus::Taken => {
+                                                (p.danger, "快捷键已被其他程序占用")
+                                            }
+                                            HotkeyStatus::Unavailable => {
+                                                (p.text_dim, "当前桌面不支持全局快捷键")
+                                            }
+                                        };
+                                        let (_, dot_resp) = ui
+                                            .container(
+                                                Style::row().w(6).h(6).rounded(3).bg(dot_color),
+                                            )
+                                            .children_with_response(|_| {});
+                                        if dot_resp.hovered() {
+                                            ui.tooltip(&dot_resp, dot_tip);
                                         }
-                                        UpdateState::UpToDate => {
-                                            ("当前已是最新版本".to_string(), p.text_muted)
-                                        }
-                                        UpdateState::Available(info) => (
-                                            format!("发现新版本 v{}，可立即下载升级", info.version),
-                                            p.accent,
-                                        ),
-                                        UpdateState::Downloading(ver) => (
-                                            format!("正在下载 v{ver} 并校验 SHA-256…"),
-                                            p.text_muted,
-                                        ),
-                                        UpdateState::ReadyToRestart(ver) => {
-                                            (format!("v{ver} 已就绪，点击重启应用生效"), p.success)
-                                        }
-                                        UpdateState::Error(err) => (err.clone(), p.danger),
+                                    }
+                                    let mut input_theme = ui.theme();
+                                    if self.hotkey_error.is_some() {
+                                        input_theme.border = p.danger;
+                                        input_theme.border_strong = p.danger;
+                                        input_theme.ring = p.danger.alpha(0.35);
+                                    }
+                                    let resp = ui.with_theme(input_theme, |ui| {
+                                        ui.text_input(&mut self.hotkey_draft)
+                                            .placeholder("alt-space")
+                                            .w(156)
+                                            .response()
+                                    });
+                                    let mut edited = resp.changed();
+                                    if resp.focused()
+                                        && let Some(cmd) = edit_cmd
+                                    {
+                                        edited |= apply_input_edit_cmd(
+                                            ui,
+                                            &resp,
+                                            &self.hotkey_draft,
+                                            cmd,
+                                        );
+                                    }
+                                    if edited {
+                                        self.hotkey_error = None;
+                                    }
+                                    if resp.submitted() {
+                                        apply_draft = true;
+                                    }
+                                    let valid =
+                                        parse_global_hotkey(self.hotkey_draft.trim()).is_some();
+                                    let unchanged = self
+                                        .hotkey_draft
+                                        .trim()
+                                        .eq_ignore_ascii_case(&self.config.hotkey);
+                                    let can_apply = valid && !unchanged;
+                                    let clicked = if can_apply {
+                                        ui.button("应用").primary().clicked()
+                                    } else {
+                                        ui.button("应用").outline().disabled(true).clicked()
                                     };
-                                    ui.text(status_sub)
-                                        .text_size(TYPE_META)
-                                        .text_color(status_col);
+                                    if clicked {
+                                        apply_draft = true;
+                                    }
                                 });
 
-                                match &self.updater.state {
-                                    UpdateState::Available(_) => {
-                                        if ui.button("立即更新").primary().small().clicked() {
-                                            download_now = true;
-                                        }
-                                    }
-                                    UpdateState::ReadyToRestart(_) => {
-                                        if ui.button("重启生效").primary().small().clicked() {
-                                            restart_now = true;
-                                        }
-                                    }
-                                    UpdateState::Checking => {
-                                        ui.button("检查中…").outline().small().loading(true);
-                                    }
-                                    UpdateState::Downloading(_) => {
-                                        ui.button("下载中…").outline().small().loading(true);
-                                    }
-                                    _ => {
-                                        if ui.button("检查更新").outline().small().clicked() {
-                                            check_now = true;
-                                        }
-                                    }
-                                }
-                            });
+                                inset_divider(ui, p);
 
-                            inset_divider(ui, p);
+                                // Row 2: Appearance (native CPUI segmented control with recessed dark track)
+                                card_row(ui, "外观模式", |ui| {
+                                    let mut mode = self.config.theme;
+                                    let mut seg_theme = ui.theme();
+                                    if seg_theme.is_dark() {
+                                        seg_theme.muted = p.surface;
+                                    }
+                                    let changed = ui.with_theme(seg_theme, |ui| {
+                                        ui.segmented(&mut mode).aria_label("外观模式").children(
+                                            |g| {
+                                                g.item(ThemeMode::System, "跟随系统");
+                                                g.item(ThemeMode::Light, "浅色");
+                                                g.item(ThemeMode::Dark, "深色");
+                                            },
+                                        )
+                                    });
+                                    if changed {
+                                        self.config.theme = mode;
+                                        self.config.save();
+                                        ui.set_appearance(mode.into());
+                                    }
+                                });
 
-                            // Row 2: Auto-update switch
-                            card_row(ui, "自动静默更新", |ui| {
-                                if self.updater.kind == InstallKind::UserWritable {
-                                    let mut auto_on = self.config.update_mode == UpdateMode::Auto;
+                                inset_divider(ui, p);
+
+                                // Row 3: Launch at login
+                                card_row(ui, "开机自启", |ui| {
                                     ui.container(Style::row().w(36).items_center()).children(
                                         |ui| {
                                             if ui
-                                                .switch(&mut auto_on, "")
-                                                .aria_label("自动静默更新")
+                                                .switch(&mut self.autostart, "")
+                                                .aria_label("开机自启")
                                                 .response()
                                                 .changed()
                                             {
-                                                let mode = if auto_on {
-                                                    UpdateMode::Auto
-                                                } else {
-                                                    UpdateMode::Manual
-                                                };
-                                                self.config.update_mode = mode;
-                                                self.config.save();
-                                                if mode == UpdateMode::Auto
-                                                    && let UpdateState::Available(info) =
-                                                        self.updater.state.clone()
+                                                install::set_autostart(self.autostart);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        });
+
+                    // Section 2: 软件更新与网络
+                    ui.container(Style::column().w_fill().gap(7))
+                        .children(|ui| {
+                            ui.container(Style::row().px(2)).children(|ui| {
+                                ui.text("软件更新与网络")
+                                    .text_size(TYPE_META)
+                                    .font_semibold()
+                                    .text_color(p.text_muted);
+                            });
+
+                            ui.container(
+                                Style::column()
+                                    .w_fill()
+                                    .px(16)
+                                    .rounded(8)
+                                    .bg(p.settings_card)
+                                    .border(1, p.border),
+                            )
+                            .children(|ui| {
+                                // Row 1: Single-line version + button-integrated update status & progress
+                                ui.container(
+                                    Style::row().w_fill().h(44).items_center().justify_between(),
+                                )
+                                .children(|ui| {
+                                    ui.container(Style::row().gap(8).items_center()).children(
+                                        |ui| {
+                                            ui.text("当前版本")
+                                                .text_size(TYPE_ROW)
+                                                .text_color(p.text);
+                                            ui.text(format!("v{CURRENT_VERSION}"))
+                                                .text_size(13)
+                                                .text_color(p.text_muted);
+                                        },
+                                    );
+
+                                    ui.container(Style::row().gap(8).items_center()).children(
+                                        |ui| match &self.updater.state {
+                                            UpdateState::Idle => {
+                                                if ui.button("检查更新").outline().clicked() {
+                                                    check_now = true;
+                                                }
+                                            }
+                                            UpdateState::Checking => {
+                                                ui.button("检查中…").outline().loading(true);
+                                            }
+                                            UpdateState::UpToDate => {
+                                                let mut muted_btn = ui.theme();
+                                                muted_btn.foreground = p.text_muted;
+                                                let resp = ui.with_theme(muted_btn, |ui| {
+                                                    ui.button("已是最新")
+                                                        .outline()
+                                                        .tooltip("点击重新检查更新")
+                                                        .response()
+                                                });
+                                                if resp.clicked() {
+                                                    check_now = true;
+                                                }
+                                            }
+                                            UpdateState::Available(info) => {
+                                                let label = format!("更新 v{}", info.version);
+                                                let tip =
+                                                    format!("点击下载并安装 v{}", info.version);
+                                                if ui
+                                                    .button(&label)
+                                                    .primary()
+                                                    .tooltip(tip)
+                                                    .clicked()
                                                 {
-                                                    self.updater.start_download(
-                                                        info,
-                                                        self.config.proxy.clone(),
-                                                        ui.waker(),
-                                                    );
+                                                    download_now = true;
+                                                }
+                                            }
+                                            UpdateState::Downloading {
+                                                version,
+                                                progress,
+                                                stage,
+                                            } => match stage {
+                                                DownloadStage::Downloading => match *progress {
+                                                    Some(pct) => {
+                                                        update_progress_button(
+                                                            ui,
+                                                            p,
+                                                            96.0,
+                                                            28.0,
+                                                            pct,
+                                                            &format!("下载 {pct}%"),
+                                                            &format!(
+                                                                "正在下载 v{version}（{pct}%）"
+                                                            ),
+                                                        );
+                                                    }
+                                                    None => {
+                                                        ui.button("下载中…")
+                                                            .outline()
+                                                            .loading(true)
+                                                            .tooltip(format!(
+                                                                "正在下载 v{version}…"
+                                                            ));
+                                                    }
+                                                },
+                                                DownloadStage::Verifying => {
+                                                    ui.button("校验中…")
+                                                        .outline()
+                                                        .loading(true)
+                                                        .tooltip(format!(
+                                                            "正在校验 v{version} SHA-256"
+                                                        ));
+                                                }
+                                                DownloadStage::Installing => {
+                                                    ui.button("安装中…")
+                                                        .outline()
+                                                        .loading(true)
+                                                        .tooltip(format!("正在安装 v{version}"));
+                                                }
+                                            },
+                                            UpdateState::ReadyToRestart(ver) => {
+                                                let tip = format!("v{ver} 已就绪，点击重启生效");
+                                                if ui
+                                                    .button("重启更新")
+                                                    .primary()
+                                                    .tooltip(tip)
+                                                    .clicked()
+                                                {
+                                                    restart_now = true;
+                                                }
+                                            }
+                                            UpdateState::Error(err) => {
+                                                ui.text(err)
+                                                    .text_size(TYPE_META)
+                                                    .text_color(p.danger);
+                                                if ui.button("重试").outline().clicked() {
+                                                    if self.updater.retry_available().is_some() {
+                                                        download_now = true;
+                                                    } else {
+                                                        check_now = true;
+                                                    }
                                                 }
                                             }
                                         },
                                     );
-                                } else {
-                                    ui.text("RPM 包管理器托管")
-                                        .text_size(TYPE_META)
-                                        .text_color(p.text_dim);
-                                }
-                            });
+                                });
 
-                            inset_divider(ui, p);
+                                inset_divider(ui, p);
 
-                            // Row 3: Proxy
-                            card_row(ui, "网络代理", |ui| {
-                                let placeholder =
-                                    self.proxy_summary.as_deref().unwrap_or("跟随系统");
-                                let resp = ui
-                                    .text_input(&mut self.proxy_draft)
-                                    .placeholder(placeholder)
-                                    .small()
-                                    .w(240)
-                                    .response();
-                                if resp.focused()
-                                    && let Some(cmd) = edit_cmd
-                                {
-                                    apply_input_edit_cmd(ui, &resp, &self.proxy_draft, cmd);
-                                }
-                                if resp.submitted() {
-                                    apply_proxy = true;
-                                }
-                                let unchanged = self.proxy_draft.trim() == self.config.proxy;
-                                if ui
-                                    .button("保存")
-                                    .outline()
-                                    .small()
-                                    .disabled(unchanged)
-                                    .clicked()
-                                {
-                                    apply_proxy = true;
-                                }
+                                // Row 2: Auto-update switch
+                                card_row(ui, "自动静默更新", |ui| {
+                                    if self.updater.kind == InstallKind::UserWritable {
+                                        let mut auto_on =
+                                            self.config.update_mode == UpdateMode::Auto;
+                                        ui.container(Style::row().w(36).items_center()).children(
+                                            |ui| {
+                                                if ui
+                                                    .switch(&mut auto_on, "")
+                                                    .aria_label("自动静默更新")
+                                                    .response()
+                                                    .changed()
+                                                {
+                                                    let mode = if auto_on {
+                                                        UpdateMode::Auto
+                                                    } else {
+                                                        UpdateMode::Manual
+                                                    };
+                                                    self.config.update_mode = mode;
+                                                    self.config.save();
+                                                    if mode == UpdateMode::Auto
+                                                        && let UpdateState::Available(info) =
+                                                            self.updater.state.clone()
+                                                    {
+                                                        self.updater.start_download(
+                                                            info,
+                                                            self.config.proxy.clone(),
+                                                            ui.waker(),
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    } else {
+                                        ui.text("RPM 包管理器托管")
+                                            .text_size(TYPE_META)
+                                            .text_color(p.text_dim);
+                                    }
+                                });
+
+                                inset_divider(ui, p);
+
+                                // Row 3: Proxy
+                                card_row(ui, "网络代理", |ui| {
+                                    let placeholder =
+                                        self.proxy_summary.as_deref().unwrap_or("跟随系统");
+                                    let resp = ui
+                                        .text_input(&mut self.proxy_draft)
+                                        .placeholder(placeholder)
+                                        .w(244)
+                                        .response();
+                                    if resp.focused()
+                                        && let Some(cmd) = edit_cmd
+                                    {
+                                        apply_input_edit_cmd(ui, &resp, &self.proxy_draft, cmd);
+                                    }
+                                    if resp.submitted() {
+                                        apply_proxy = true;
+                                    }
+                                    let unchanged = self.proxy_draft.trim() == self.config.proxy;
+                                    let clicked = if unchanged {
+                                        ui.button("保存").outline().disabled(true).clicked()
+                                    } else {
+                                        ui.button("保存").primary().clicked()
+                                    };
+                                    if clicked {
+                                        apply_proxy = true;
+                                    }
+                                });
                             });
                         });
-                    });
-            });
+                });
+        });
 
         // 3. Same unified floating footer (44px, Switchblade FOOTER_H)
         ui.container(
@@ -2052,7 +2197,11 @@ impl Launcher {
             self.updater
                 .start_check(self.config.proxy.clone(), ui.waker());
         } else if download_now {
-            if let UpdateState::Available(info) = self.updater.state.clone() {
+            let info = match &self.updater.state {
+                UpdateState::Available(info) => Some(info.clone()),
+                _ => self.updater.retry_available(),
+            };
+            if let Some(info) = info {
                 self.updater
                     .start_download(info, self.config.proxy.clone(), ui.waker());
             }
@@ -2424,8 +2573,138 @@ fn search_input_theme(ui: &Ui<'_>) -> Theme {
     t
 }
 
+/// Winc-aligned Settings control proportions (`SETTINGS_CONTROL_H = 28px`, 13px control text,
+/// preserving CPUI `Size::Medium` horizontal padding of 10px for inputs/segments and 14px for buttons).
+fn settings_ctrl_theme(ui: &Ui<'_>) -> Theme {
+    let mut t = ui.theme();
+    t.control_height = 28.0;
+    t.font_size = 13.0;
+    t
+}
+
+fn update_progress_button(
+    ui: &mut Ui<'_>,
+    p: &Palette,
+    width: f32,
+    height: f32,
+    pct: u8,
+    label: &str,
+    tip: &str,
+) {
+    let t = ui.theme();
+    let fill_w = ((width - 2.0) * f32::from(pct.min(100)) / 100.0).max(0.0);
+    let fill_col = t.accent.alpha(if t.is_dark() { 0.34 } else { 0.18 });
+    let (_, resp) = ui
+        .container(
+            Style::stack()
+                .w(width)
+                .h(height)
+                .rounded(t.radius)
+                .bg(t.surface)
+                .border(1, t.accent.alpha(if t.is_dark() { 0.48 } else { 0.38 }))
+                .overflow_hidden(),
+        )
+        .children_with_response(|ui| {
+            if fill_w > 0.5 {
+                ui.container(Style::row().w(fill_w).h_fill().bg(fill_col))
+                    .children(|_| {});
+            }
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h_fill()
+                    .items_center()
+                    .justify_center(),
+            )
+            .children(|ui| {
+                ui.text(label)
+                    .text_size(t.font_size)
+                    .font_medium()
+                    .text_color(p.accent);
+            });
+        });
+    if resp.hovered() {
+        ui.tooltip(&resp, tip);
+    }
+}
+
+fn footer_update_pill(
+    ui: &mut Ui<'_>,
+    p: &Palette,
+    label: &str,
+    icon: IconName,
+    solid: bool,
+    tip: &str,
+) -> bool {
+    let t = ui.theme();
+    let (bg, hover_bg, border, fg) = if solid {
+        (t.accent, t.accent_hover, t.accent, t.accent_foreground)
+    } else {
+        (
+            t.accent.alpha(if t.is_dark() { 0.18 } else { 0.10 }),
+            t.accent.alpha(if t.is_dark() { 0.28 } else { 0.18 }),
+            t.accent.alpha(if t.is_dark() { 0.42 } else { 0.32 }),
+            p.accent,
+        )
+    };
+    let (_, resp) = ui
+        .container(
+            Style::row()
+                .h(24)
+                .px(9)
+                .gap(5)
+                .rounded(6)
+                .bg(bg)
+                .border(1, border)
+                .items_center(),
+        )
+        .hover(move |s| s.bg(hover_bg))
+        .children_with_response(|ui| {
+            ui.icon(icon).size(12).text_color(fg);
+            ui.text(label)
+                .text_size(TYPE_META)
+                .font_medium()
+                .text_color(fg);
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+        ui.tooltip(&resp, tip);
+    }
+    resp.clicked()
+}
+
+fn footer_retry_pill(ui: &mut Ui<'_>, p: &Palette, err: &str) -> bool {
+    let dark = ui.theme().is_dark();
+    let bg = p.danger.alpha(if dark { 0.16 } else { 0.10 });
+    let hover_bg = p.danger.alpha(if dark { 0.26 } else { 0.18 });
+    let border = p.danger.alpha(if dark { 0.42 } else { 0.32 });
+    let (_, resp) = ui
+        .container(
+            Style::row()
+                .h(24)
+                .px(9)
+                .gap(5)
+                .rounded(6)
+                .bg(bg)
+                .border(1, border)
+                .items_center(),
+        )
+        .hover(move |s| s.bg(hover_bg))
+        .children_with_response(|ui| {
+            ui.text("重试更新")
+                .text_size(TYPE_META)
+                .font_medium()
+                .text_color(p.danger);
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+        ui.tooltip(&resp, err);
+    }
+    resp.clicked()
+}
+
 fn card_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
-    ui.container(Style::row().w_fill().h(42).items_center().justify_between())
+    ui.container(Style::row().w_fill().h(44).items_center().justify_between())
         .children(|ui| {
             ui.text(label).text_size(TYPE_ROW);
             ui.container(Style::row().gap(8).items_center())
@@ -3527,6 +3806,77 @@ mod tests {
                         app.clip_query = clip_query.into();
                         app.refilter_clips();
                     }
+                    let (light, dark_theme) = flint_themes();
+                    let mut target = Offscreen::with_fonts(PANEL_W, PANEL_H, 2.0, &flint_fonts(""))
+                        .expect("off");
+                    let mut ctx = Context::new(if dark { dark_theme } else { light });
+                    ctx.set_themes(light, dark_theme);
+                    ctx.set_appearance(if dark {
+                        cpui::Appearance::Dark
+                    } else {
+                        cpui::Appearance::Light
+                    });
+                    ctx.set_window_focused(true);
+                    ctx.frame(&mut target, &mut app);
+                    ctx.frame(&mut target, &mut app);
+                    save_snap(&target, &format!("{extra_dir}/{name}-{suffix}.png"));
+                }
+
+                // Render key update states (Available, Downloading 42%, ReadyToRestart, Error)
+                let demo_release = updater::ReleaseInfo {
+                    version: "0.17.0".into(),
+                    tarball_url: None,
+                    sha256_url: None,
+                    rpm_url: None,
+                    rpm_sha256_url: None,
+                };
+                for (name, view, state) in [
+                    (
+                        "settings-available",
+                        View::Settings,
+                        UpdateState::Available(demo_release.clone()),
+                    ),
+                    (
+                        "settings-downloading",
+                        View::Settings,
+                        UpdateState::Downloading {
+                            version: "0.17.0".into(),
+                            progress: Some(42),
+                            stage: DownloadStage::Downloading,
+                        },
+                    ),
+                    (
+                        "settings-ready",
+                        View::Settings,
+                        UpdateState::ReadyToRestart("0.17.0".into()),
+                    ),
+                    (
+                        "settings-error",
+                        View::Settings,
+                        UpdateState::Error("无法连接 GitHub".into()),
+                    ),
+                    (
+                        "search-downloading",
+                        View::Search,
+                        UpdateState::Downloading {
+                            version: "0.17.0".into(),
+                            progress: Some(42),
+                            stage: DownloadStage::Downloading,
+                        },
+                    ),
+                    (
+                        "search-ready",
+                        View::Search,
+                        UpdateState::ReadyToRestart("0.17.0".into()),
+                    ),
+                ] {
+                    let mut app = make_app(view);
+                    app.config.theme = if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    };
+                    app.updater.state = state;
                     let (light, dark_theme) = flint_themes();
                     let mut target = Offscreen::with_fonts(PANEL_W, PANEL_H, 2.0, &flint_fonts(""))
                         .expect("off");
