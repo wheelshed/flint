@@ -797,18 +797,12 @@ impl Launcher {
 
         // 2. Results list (quiet section label on empty query + zero-border concentric pill)
         if self.results.is_empty() {
-            ui.container(
-                Style::column()
-                    .w_fill()
-                    .h_fill()
-                    .items_center()
-                    .justify_center(),
-            )
-            .children(|ui| {
-                ui.text("无匹配应用")
-                    .text_size(TYPE_ROW)
-                    .text_color(p.text_muted);
-            });
+            let (title, hint) = if self.query.trim().is_empty() {
+                ("未发现应用", "按 Ctrl+R 重新扫描系统应用目录")
+            } else {
+                ("无匹配应用", "换个关键词，或按 Esc 清空搜索")
+            };
+            empty_state(ui, p, IconName::Search, title, hint);
         } else {
             let query_trimmed = self.query.trim().to_lowercase();
             if query_trimmed.is_empty() {
@@ -1258,33 +1252,17 @@ impl Launcher {
                 .text_color(p.text_dim);
         });
 
-        // 3. Split pane: 330px left list | 1px divider | right preview card + metadata
+        // 3. Split pane when results exist; single centered empty state (no stray divider) otherwise
         let selected = self.clip_results.get(self.clip_selected).copied();
         let bitmap = selected.and_then(|idx| self.clipboard.bitmap_for(idx));
         let selected_item = selected.and_then(|idx| self.clipboard.items.get(idx));
         let selected_id = selected_item.map(|item| item.id);
 
-        ui.container(Style::row().w_fill().h_fill()).children(|ui| {
-            // Left list column (`CLIP_SPLIT_X = 330`)
-            ui.container(Style::column().w(CLIP_SPLIT_X).h_fill().px(INSET_OUTER))
-                .children(|ui| {
-                    if self.clip_results.is_empty() {
-                        ui.container(
-                            Style::column()
-                                .w_fill()
-                                .h_fill()
-                                .items_center()
-                                .justify_center(),
-                        )
-                        .children(|ui| {
-                            let msg = if self.clipboard.items.is_empty() {
-                                "暂无剪贴板记录"
-                            } else {
-                                "无匹配记录"
-                            };
-                            ui.text(msg).text_size(13).text_color(p.text_muted);
-                        });
-                    } else {
+        if let Some(item) = selected_item {
+            ui.container(Style::row().w_fill().h_fill()).children(|ui| {
+                // Left list column (`CLIP_SPLIT_X = 330`)
+                ui.container(Style::column().w(CLIP_SPLIT_X).h_fill().px(INSET_OUTER))
+                    .children(|ui| {
                         let list_resp = ui
                             .list(self.clip_results.len())
                             .row_height(CLIP_ROW_SLOT_H)
@@ -1409,29 +1387,27 @@ impl Launcher {
                             )
                             .children(|_| {});
                         }
-                    }
-                });
+                    });
 
-            // Quiet 1px split-pane divider aligned with the top of the first pill and preview card
-            ui.container(Style::column().w(1).h_fill().pt(1).pb(4))
+                // Quiet 1px split-pane divider aligned with the top of the first pill and preview card
+                ui.container(Style::column().w(1).h_fill().pt(1).pb(4))
+                    .children(|ui| {
+                        ui.container(Style::column().w(1).h_fill().bg(p.divider))
+                            .children(|_| {});
+                    });
+
+                // Right preview & metadata pane: top flush with first row pill (`pt(1)` = (38 - 36)/2)
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .h_fill()
+                        .pl(16)
+                        .pr(SPINE_X)
+                        .pt(1)
+                        .pb(6)
+                        .gap(14),
+                )
                 .children(|ui| {
-                    ui.container(Style::column().w(1).h_fill().bg(p.divider))
-                        .children(|_| {});
-                });
-
-            // Right preview & metadata pane: top flush with first row pill (`pt(1)` = (38 - 36)/2)
-            ui.container(
-                Style::column()
-                    .w_fill()
-                    .h_fill()
-                    .pl(16)
-                    .pr(SPINE_X)
-                    .pt(1)
-                    .pb(6)
-                    .gap(14),
-            )
-            .children(|ui| {
-                if let Some(item) = selected_item {
                     // Preview card (Winc recessed surface with 8px card radius and 1px border)
                     ui.container(
                         Style::column()
@@ -1514,22 +1490,16 @@ impl Launcher {
                             clip_meta_row(ui, p, "大小", &item.size_label());
                             clip_meta_row(ui, p, "时间", &item.relative_time());
                         });
-                } else {
-                    ui.container(
-                        Style::column()
-                            .w_fill()
-                            .h_fill()
-                            .items_center()
-                            .justify_center(),
-                    )
-                    .children(|ui| {
-                        ui.text("复制任意文本或图片后自动记录")
-                            .text_size(12.5)
-                            .text_color(p.text_dim);
-                    });
-                }
+                });
             });
-        });
+        } else {
+            let (title, hint) = if self.clipboard.items.is_empty() {
+                ("暂无剪贴板记录", "复制任意文本或图片后将自动记录")
+            } else {
+                ("无匹配记录", "切换分类、换个关键词，或按 Esc 清空搜索")
+            };
+            empty_state(ui, p, IconName::Clipboard, title, hint);
+        }
 
         // 4. Unified floating footer (44px, Switchblade FOOTER_H)
         ui.container(
@@ -2521,6 +2491,44 @@ fn is_code_type(word: &str) -> bool {
     )
 }
 
+/// Centered full-panel empty state modeled after Switchblade (`clipboard-empty-dark.png`)
+/// with Winc card badge (`44×44, r=8`) + title + muted helper copy.
+fn empty_state(ui: &mut Ui<'_>, p: &Palette, icon: IconName, title: &str, hint: &str) {
+    ui.container(
+        Style::column()
+            .w_fill()
+            .h_fill()
+            .gap(10)
+            .pb(12)
+            .items_center()
+            .justify_center(),
+    )
+    .children(|ui| {
+        ui.container(
+            Style::row()
+                .w(44)
+                .h(44)
+                .rounded(8)
+                .bg(p.settings_card)
+                .border(1, p.border)
+                .items_center()
+                .justify_center(),
+        )
+        .children(|ui| {
+            ui.icon(icon).size(20).text_color(p.text_muted);
+        });
+
+        ui.container(Style::column().gap(4).items_center())
+            .children(|ui| {
+                ui.text(title)
+                    .text_size(TYPE_ROW)
+                    .font_medium()
+                    .text_color(p.text);
+                ui.text(hint).text_size(TYPE_META).text_color(p.text_muted);
+            });
+    });
+}
+
 fn clip_meta_row(ui: &mut Ui<'_>, p: &Palette, label: &str, value: &str) {
     ui.container(Style::row().w_fill().items_center().justify_between())
         .children(|ui| {
@@ -3344,6 +3352,44 @@ mod tests {
                 ctx.frame(&mut target, &mut app);
                 ctx.frame(&mut target, &mut app);
                 save_snap(&target, &format!("assets/{name}-{suffix}.png"));
+            }
+
+            if let Ok(extra_dir) = std::env::var("FLINT_EXTRA_PREVIEWS") {
+                let _ = std::fs::create_dir_all(&extra_dir);
+                for (name, view, query, clip_query) in [
+                    ("search-query", View::Search, "win", ""),
+                    ("search-empty", View::Search, "zzzznoapp", ""),
+                    ("clipboard-empty", View::Clipboard, "", "zzzznoclip"),
+                ] {
+                    let mut app = make_app(view);
+                    app.config.theme = if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    };
+                    if !query.is_empty() {
+                        app.query = query.into();
+                        app.refilter();
+                    }
+                    if !clip_query.is_empty() {
+                        app.clip_query = clip_query.into();
+                        app.refilter_clips();
+                    }
+                    let (light, dark_theme) = flint_themes();
+                    let mut target = Offscreen::with_fonts(PANEL_W, PANEL_H, 2.0, &flint_fonts(""))
+                        .expect("off");
+                    let mut ctx = Context::new(if dark { dark_theme } else { light });
+                    ctx.set_themes(light, dark_theme);
+                    ctx.set_appearance(if dark {
+                        cpui::Appearance::Dark
+                    } else {
+                        cpui::Appearance::Light
+                    });
+                    ctx.set_window_focused(true);
+                    ctx.frame(&mut target, &mut app);
+                    ctx.frame(&mut target, &mut app);
+                    save_snap(&target, &format!("{extra_dir}/{name}-{suffix}.png"));
+                }
             }
         }
     }
