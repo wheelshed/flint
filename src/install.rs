@@ -187,7 +187,6 @@ pub fn run_user_install() -> Result<(), String> {
 
     // Spawn installed binary detached so closing the terminal will not kill Flint.
     let mut cmd = Command::new(&target_bin);
-    crate::apps::restore_child_env(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

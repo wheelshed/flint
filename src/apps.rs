@@ -5,28 +5,6 @@ use std::sync::{Mutex, OnceLock};
 
 use pinyin::ToPinyin;
 
-static ORIG_XMODIFIERS: OnceLock<Option<String>> = OnceLock::new();
-
-/// Saves original `XMODIFIERS` before Flint disables XIM for itself so child apps
-/// launched by Flint keep full input-method support (e.g. Fcitx).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn save_original_xmodifiers(val: Option<String>) {
-    let _ = ORIG_XMODIFIERS.set(val);
-}
-
-pub(crate) fn restore_child_env(cmd: &mut Command) {
-    if let Some(orig) = ORIG_XMODIFIERS.get() {
-        match orig {
-            Some(val) => {
-                cmd.env("XMODIFIERS", val);
-            }
-            None => {
-                cmd.env_remove("XMODIFIERS");
-            }
-        }
-    }
-}
-
 fn detach_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     {
@@ -68,7 +46,6 @@ impl AppEntry {
         }
 
         let mut cmd = Command::new(program);
-        restore_child_env(&mut cmd);
         detach_process_group(&mut cmd);
         if let Some(dir) = &self.working_dir {
             cmd.current_dir(dir);
@@ -373,7 +350,6 @@ fn launch_in_terminal(program: &str, args: &[String], working_dir: Option<&str>)
             "-e"
         };
         let mut cmd = Command::new(&term);
-        restore_child_env(&mut cmd);
         detach_process_group(&mut cmd);
         if let Some(dir) = working_dir {
             cmd.current_dir(dir);

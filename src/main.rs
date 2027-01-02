@@ -2383,7 +2383,7 @@ impl App for Launcher {
             self.reload_apps();
             self.request_icons(ui.waker());
         }
-        // Check `ui.input().shortcuts` directly because CPUI 0.4.3's `pastes()` matches Ctrl+V
+        // Check `ui.input().shortcuts` directly because CPUI 0.5.0's `pastes()` still matches Ctrl+V
         // without excluding Shift, causing focused text inputs to claim Ctrl+Shift+V and paste.
         if ui
             .input()
@@ -3155,20 +3155,7 @@ fn window_options(start_hidden: bool, config: &AppConfig) -> Options {
     opts
 }
 
-#[cfg(target_os = "linux")]
-fn bypass_cpui_x11_xim_bug() {
-    let orig = std::env::var("XMODIFIERS").ok();
-    apps::save_original_xmodifiers(orig);
-    // SAFETY: called at the very start of `main` before spawning any threads.
-    unsafe {
-        std::env::set_var("XMODIFIERS", "@im=none");
-    }
-}
-
 fn main() -> Result<(), cpui::Error> {
-    #[cfg(target_os = "linux")]
-    bypass_cpui_x11_xim_bug();
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("flint {CURRENT_VERSION}");

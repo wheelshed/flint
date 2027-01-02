@@ -572,7 +572,6 @@ fn spawn_relaunch_waiter(start_hidden: bool) -> std::io::Result<()> {
     };
 
     let mut cmd = Command::new("/bin/sh");
-    crate::apps::restore_child_env(&mut cmd);
     cmd.args(["-c", script, "sh"])
         .arg(std::process::id().to_string())
         .arg(program)
